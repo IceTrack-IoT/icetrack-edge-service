@@ -12,6 +12,32 @@ from telemetry.infrastructure.models import TelemetrySampleModel
 class TelemetryRepository:
     """Store samples locally and enforce device-scoped event idempotency."""
 
+    def migrate_schema(self) -> None:
+        """Add firmware-v2 telemetry columns without discarding queued records."""
+        database = TelemetrySampleModel._meta.database
+        existing_columns = {
+            column.name for column in database.get_columns("telemetry_samples")
+        }
+        additions = {
+            "firmware_version": "VARCHAR(30) NULL",
+            "temperature": "REAL NULL",
+            "humidity": "REAL NULL",
+            "light_level": "INTEGER NULL",
+            "presence": "BOOLEAN NULL",
+            "presence_available": "BOOLEAN NULL",
+            "sensor_valid": "BOOLEAN NULL",
+            "sensor_failures": "INTEGER NULL",
+            "sequence": "INTEGER NULL",
+            "uptime_ms": "INTEGER NULL",
+            "captured_epoch": "INTEGER NULL",
+        }
+        with database.atomic():
+            for column, definition in additions.items():
+                if column not in existing_columns:
+                    database.execute_sql(
+                        f'ALTER TABLE "telemetry_samples" ADD COLUMN "{column}" {definition}'
+                    )
+
     def save_idempotently(self, sample: TelemetrySample) -> TelemetrySaveResult:
         """Insert a sample or resolve a semantically identical retry."""
         existing = self._find_by_event(sample.submitting_device.device_uid, sample.event_id.value)
@@ -27,15 +53,27 @@ class TelemetryRepository:
                 row = TelemetrySampleModel.create(
                     device_uid=sample.submitting_device.device_uid,
                     event_id=sample.event_id.value,
-                    freezer_temperature=sample.freezer_temperature,
-                    ambient_temperature=sample.ambient_temperature,
-                    ambient_humidity=sample.ambient_humidity,
-                    interior_light_lux=sample.interior_light_lux,
-                    door_open=sample.door_open,
-                    humidity_critical=sample.humidity_critical,
-                    general_alert=sample.general_alert,
+                    # Legacy columns remain populated until the cloud-outbox migration.
+                    freezer_temperature=sample.temperature,
+                    ambient_temperature=sample.temperature,
+                    ambient_humidity=sample.humidity,
+                    interior_light_lux=sample.light_level or 0,
+                    door_open=False,
+                    humidity_critical=False,
+                    general_alert=False,
                     recorded_at=sample.recorded_at.value,
                     received_at=sample.received_at,
+                    firmware_version=sample.firmware_version,
+                    temperature=sample.temperature,
+                    humidity=sample.humidity,
+                    light_level=sample.light_level,
+                    presence=sample.presence,
+                    presence_available=sample.presence_available,
+                    sensor_valid=sample.sensor_valid,
+                    sensor_failures=sample.sensor_failures,
+                    sequence=sample.sequence,
+                    uptime_ms=sample.uptime_ms,
+                    captured_epoch=sample.captured_epoch,
                 )
         except peewee.IntegrityError:
             existing = self._find_by_event(
@@ -62,13 +100,17 @@ class TelemetryRepository:
             id=row.id,
             submitting_device=SubmittingDevice(row.device_uid),
             event_id=TelemetryEventId(row.event_id),
-            freezer_temperature=row.freezer_temperature,
-            ambient_temperature=row.ambient_temperature,
-            ambient_humidity=row.ambient_humidity,
-            interior_light_lux=row.interior_light_lux,
-            door_open=row.door_open,
-            humidity_critical=row.humidity_critical,
-            general_alert=row.general_alert,
+            firmware_version=row.firmware_version or "legacy",
+            temperature=row.temperature if row.temperature is not None else row.freezer_temperature,
+            humidity=row.humidity if row.humidity is not None else row.ambient_humidity,
+            light_level=row.light_level,
+            presence=row.presence,
+            presence_available=bool(row.presence_available) if row.presence_available is not None else False,
+            sensor_valid=bool(row.sensor_valid) if row.sensor_valid is not None else True,
+            sensor_failures=row.sensor_failures or 0,
+            sequence=row.sequence or 0,
+            uptime_ms=row.uptime_ms or 0,
+            captured_epoch=row.captured_epoch or 0,
             recorded_at=RecordedAt(row.recorded_at),
             received_at=row.received_at,
         )

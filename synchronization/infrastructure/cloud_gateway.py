@@ -1,4 +1,4 @@
-"""HTTP adapter that connects the local Edge outbox to IceTrack cloud APIs."""
+"""HTTP adapter for Device Management configuration and Monitoring ingestion."""
 
 import json
 from dataclasses import dataclass
@@ -6,22 +6,36 @@ from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
 from synchronization.infrastructure.repositories import TelemetrySyncBatch
+from telemetry.infrastructure.control_repository import EdgeEvent
 
 
 class CloudRequestError(RuntimeError):
-    """Raised when the cloud cannot authenticate a device or accept a batch."""
+    """Raised when the cloud cannot authenticate the Edge or accept its request."""
 
 
 @dataclass(frozen=True)
-class AuthenticatedCloudDevice:
-    """Cloud identities resolved from a valid Edge device credential."""
+class CloudConfiguration:
+    """A validated configuration returned by Device Management."""
 
-    device_id: int
-    equipment_id: int
+    config_version: int
+    min_celsius: float
+    max_celsius: float
+    sustained_excursion_minutes: int
+    hysteresis_margin_celsius: float
+    missed_sync_windows_for_offline: int
+    grants: list[dict[str, object]]
+
+
+@dataclass(frozen=True)
+class ConfigurationPollResult:
+    """Either an unchanged ETag response or a replacement configuration."""
+
+    unchanged: bool
+    configuration: CloudConfiguration | None = None
 
 
 class IceTrackCloudGateway:
-    """Call Device Management and Monitoring through their HTTP contracts."""
+    """Call the public cloud routes authenticated by the device API key."""
 
     def __init__(
         self,
@@ -38,65 +52,116 @@ class IceTrackCloudGateway:
         """Whether the Edge has the endpoint and key required for cloud delivery."""
         return bool(self._cloud_api_base_url and self._device_api_key)
 
-    def authenticate_device(self, device_uid: str) -> AuthenticatedCloudDevice:
-        """Resolve the cloud device and equipment IDs for an enrolled ESP32."""
-        response = self._post(
-            "/internal/v1/devices/authenticate", {"device_uid": device_uid}
+    def fetch_configuration(self, etag: str | None) -> ConfigurationPollResult:
+        """Poll Device Management, sending the cached version through If-None-Match."""
+        headers = {"Accept": "application/json"}
+        if etag:
+            headers["If-None-Match"] = etag
+        status, response = self._request(
+            "GET", "/api/v1/devices/me/config", headers=headers
         )
+        if status == 304:
+            return ConfigurationPollResult(unchanged=True)
         try:
-            return AuthenticatedCloudDevice(
-                device_id=int(response["device_id"]),
-                equipment_id=int(response["equipment_id"]),
+            return ConfigurationPollResult(
+                unchanged=False,
+                configuration=CloudConfiguration(
+                    config_version=int(response["config_version"]),
+                    min_celsius=float(response["min_celsius"]),
+                    max_celsius=float(response["max_celsius"]),
+                    sustained_excursion_minutes=int(
+                        response["sustained_excursion_minutes"]
+                    ),
+                    hysteresis_margin_celsius=float(
+                        response["hysteresis_margin_celsius"]
+                    ),
+                    missed_sync_windows_for_offline=int(
+                        response["missed_sync_windows_for_offline"]
+                    ),
+                    grants=list(response.get("grants", [])),
+                ),
             )
         except (KeyError, TypeError, ValueError) as error:
-            raise CloudRequestError(
-                "Cloud device authentication response is incomplete"
-            ) from error
+            raise CloudRequestError("Cloud configuration response is incomplete") from error
 
-    def submit_batch(
-        self, batch: TelemetrySyncBatch, cloud_device: AuthenticatedCloudDevice
-    ) -> None:
-        """Send one already-persisted batch to the Monitoring bounded context."""
-        self._post(
-            "/api/v1/telemetry",
-            {
-                "reading_uid": batch.batch_uid,
-                "equipment_id": cloud_device.equipment_id,
-                "device_id": cloud_device.device_id,
-                "min_temperature": batch.min_temperature,
-                "max_temperature": batch.max_temperature,
-                "avg_temperature": batch.avg_temperature,
-                "humidity": batch.avg_humidity,
-                "sample_count": batch.sample_count,
-                "recorded_at": batch.recorded_at.isoformat().replace("+00:00", "Z"),
-            },
-        )
+    def submit_batch(self, batch: TelemetrySyncBatch) -> None:
+        """Deliver one persisted batch; cloud identity comes from the API key."""
+        payload: dict[str, object] = {
+            "reading_uid": batch.batch_uid,
+            "min_temperature": batch.min_temperature,
+            "max_temperature": batch.max_temperature,
+            "avg_temperature": batch.avg_temperature,
+            "raw_min_temperature": batch.raw_min_temperature,
+            "raw_max_temperature": batch.raw_max_temperature,
+            "raw_avg_temperature": batch.raw_avg_temperature,
+            "humidity": batch.avg_humidity,
+            "sample_count": batch.sample_count,
+            "recorded_at": batch.recorded_at.isoformat().replace("+00:00", "Z"),
+            "applied_config_version": batch.applied_config_version,
+        }
+        if batch.light_level_max is not None:
+            payload["light_level_max"] = batch.light_level_max
+        if batch.presence_detected is not None:
+            payload["presence_detected"] = batch.presence_detected
+        self._request("POST", "/api/v1/telemetry", payload=payload)
 
-    def _post(self, path: str, payload: dict[str, object]) -> dict[str, object]:
+    def submit_event(self, event: EdgeEvent) -> None:
+        """Deliver one locally detected excursion or maintenance transition."""
+        payload: dict[str, object] = {
+            "event_uid": event.event_uid,
+            "type": event.event_type,
+            "occurred_at": event.occurred_at.isoformat().replace("+00:00", "Z"),
+        }
+        if event.temperature_celsius is not None:
+            payload["temperature_celsius"] = event.temperature_celsius
+        if event.peak_temperature_celsius is not None:
+            payload["peak_temperature_celsius"] = event.peak_temperature_celsius
+        if event.origin is not None:
+            payload["origin"] = event.origin
+        if event.closure_reason is not None:
+            payload["closure_reason"] = event.closure_reason
+        self._request("POST", "/api/v1/telemetry/events", payload=payload)
+
+    def _request(
+        self,
+        method: str,
+        path: str,
+        payload: dict[str, object] | None = None,
+        headers: dict[str, str] | None = None,
+    ) -> tuple[int, dict[str, object]]:
         if not self.is_configured:
             raise CloudRequestError("Cloud synchronization is not configured")
+        request_headers = {
+            "Accept": "application/json",
+            "X-API-Key": self._device_api_key or "",
+            **(headers or {}),
+        }
+        body = None
+        if payload is not None:
+            body = json.dumps(payload).encode("utf-8")
+            request_headers["Content-Type"] = "application/json"
         request = Request(
             self._cloud_api_base_url + path,
-            data=json.dumps(payload).encode("utf-8"),
-            headers={
-                "Content-Type": "application/json",
-                "X-API-Key": self._device_api_key or "",
-            },
-            method="POST",
+            data=body,
+            headers=request_headers,
+            method=method,
         )
         try:
             with urlopen(request, timeout=self._timeout_seconds) as response:
-                body = response.read().decode("utf-8")
+                status = response.status
+                response_body = response.read().decode("utf-8")
         except HTTPError as error:
+            if error.code == 304:
+                return 304, {}
             raise CloudRequestError(
                 "Cloud request failed with HTTP status " + str(error.code)
             ) from error
         except URLError as error:
             raise CloudRequestError("Cloud request could not be completed") from error
         try:
-            parsed = json.loads(body) if body else {}
+            parsed = json.loads(response_body) if response_body else {}
         except json.JSONDecodeError as error:
             raise CloudRequestError("Cloud response is not valid JSON") from error
         if not isinstance(parsed, dict):
             raise CloudRequestError("Cloud response must be a JSON object")
-        return parsed
+        return status, parsed

@@ -25,9 +25,28 @@ def init_db() -> None:
     """Create the tables owned by the bounded contexts when they are absent."""
     connect_database()
     from iam.infrastructure.models import EdgeDeviceModel
-    from synchronization.infrastructure.models import TelemetrySyncBatchModel
-    from telemetry.infrastructure.models import TelemetrySampleModel
+    from synchronization.infrastructure.models import (
+        EdgeConfigurationModel,
+        TelemetrySyncBatchModel,
+    )
+    from telemetry.infrastructure.models import (
+        EdgeActionReceiptModel,
+        EdgeButtonActivationModel,
+        EdgeEventOutboxModel,
+        EdgeRuntimeStateModel,
+        TelemetrySampleModel,
+    )
 
     db.create_tables(
-        [EdgeDeviceModel, TelemetrySampleModel, TelemetrySyncBatchModel], safe=True
+        [
+            EdgeDeviceModel,
+            TelemetrySampleModel,
+            EdgeRuntimeStateModel,
+            EdgeButtonActivationModel,
+            EdgeActionReceiptModel,
+            EdgeEventOutboxModel,
+            TelemetrySyncBatchModel,
+            EdgeConfigurationModel,
+        ],
+        safe=True,
     )

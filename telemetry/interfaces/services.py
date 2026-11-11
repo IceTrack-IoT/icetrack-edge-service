@@ -1,49 +1,94 @@
-"""Flask HTTP adapter for refrigeration telemetry ingestion."""
+"""Flask HTTP adapter for the ESP32 refrigeration-reading contract."""
 
-from datetime import datetime
+from datetime import UTC, datetime
 
 from flask import current_app, jsonify, request
 from flask_openapi3 import APIBlueprint
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from shared.interfaces.openapi import (
-    API_KEY_SECURITY,
+    DEVICE_KEY_SECURITY,
+    EDGE_GRANT_SECURITY,
     ErrorResponse,
     TELEMETRY_TAG,
-    TelemetrySampleResponse,
+    TelemetryReadingResponse,
     document_without_runtime_validation,
 )
 from telemetry.application.errors import DeviceAuthenticationFailed
+from telemetry.application.technician_services import CommandConflict, EdgeGrantDenied
 from telemetry.domain.errors import TelemetryEventConflict
 
 
 telemetry_api = APIBlueprint("telemetry_api", __name__, abp_tags=[TELEMETRY_TAG])
 
 
-class TelemetrySampleRequest(BaseModel):
-    """HTTP contract emitted by an ESP32 for one sensor-reading cycle."""
+class TelemetryReadingRequest(BaseModel):
+    """Payload emitted by the current ESP32 firmware every sampling cycle."""
 
-    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    model_config = ConfigDict(
+        extra="forbid", str_strip_whitespace=True, populate_by_name=True
+    )
 
-    device_uid: str = Field(..., min_length=1, max_length=64)
-    event_id: str = Field(..., min_length=1, max_length=128)
-    freezer_temperature: float = Field(..., ge=-80, le=80)
-    ambient_temperature: float = Field(..., ge=-80, le=80)
-    ambient_humidity: float = Field(..., ge=0, le=100)
-    interior_light_lux: float = Field(..., ge=0, le=500_000)
-    door_open: bool
-    humidity_critical: bool
-    general_alert: bool
-    recorded_at: datetime | None = None
+    device_id: str = Field(..., alias="deviceId", min_length=1, max_length=64)
+    firmware_version: str = Field(
+        ..., alias="firmwareVersion", min_length=1, max_length=30
+    )
+    reading_uid: str = Field(..., alias="readingUid", min_length=1, max_length=128)
+    temperature: float = Field(..., ge=0, le=50)
+    humidity: float = Field(..., ge=20, le=90)
+    light_level: int | None = Field(None, alias="lightLevel", ge=0, le=100)
+    presence: bool | None = None
+    presence_available: bool = Field(True, alias="presenceAvailable")
+    sensor_valid: bool = Field(..., alias="sensorValid")
+    sensor_failures: int = Field(..., alias="sensorFailures", ge=0)
+    sequence: int = Field(..., ge=0)
+    uptime_ms: int = Field(..., alias="uptimeMs", ge=0)
+    captured_at: int = Field(..., alias="capturedAt", ge=0)
+
+
+class ButtonEventRequest(BaseModel):
+    """Long-press event emitted by the ESP32 maintenance button."""
+
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True, populate_by_name=True)
+
+    device_id: str = Field(..., alias="deviceId", min_length=1, max_length=64)
+    press_type: str = Field(..., alias="pressType", pattern="^LONG$")
+    event_uid: str = Field(..., alias="eventUid", min_length=1, max_length=128)
+    timestamp: int = Field(..., ge=0)
+    captured_at: int = Field(..., alias="capturedAt", ge=0)
+    uptime_ms: int = Field(..., alias="uptimeMs", ge=0)
+
+
+class MaintenanceCommandRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True, populate_by_name=True)
+
+    device_id: str = Field(..., alias="deviceId", min_length=1, max_length=64)
+    command_uid: str = Field(..., alias="commandUid", min_length=1, max_length=128)
+    active: bool
+
+
+class BuzzerMuteCommandRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True, populate_by_name=True)
+
+    device_id: str = Field(..., alias="deviceId", min_length=1, max_length=64)
+    command_uid: str = Field(..., alias="commandUid", min_length=1, max_length=128)
+    muted: bool
+
+
+class SignalTestCommandRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True, populate_by_name=True)
+
+    device_id: str = Field(..., alias="deviceId", min_length=1, max_length=64)
+    command_uid: str = Field(..., alias="commandUid", min_length=1, max_length=128)
 
 
 @telemetry_api.post(
-    "/api/v1/telemetry/samples",
-    summary="Store an ESP32 sensor-reading cycle",
-    security=API_KEY_SECURITY,
+    "/edge/api/v1/readings",
+    summary="Store an ESP32 refrigeration reading",
+    security=DEVICE_KEY_SECURITY,
     responses={
-        200: TelemetrySampleResponse,
-        201: TelemetrySampleResponse,
+        200: TelemetryReadingResponse,
+        201: TelemetryReadingResponse,
         400: ErrorResponse,
         401: ErrorResponse,
         409: ErrorResponse,
@@ -51,59 +96,177 @@ class TelemetrySampleRequest(BaseModel):
     },
 )
 @document_without_runtime_validation
-def create_telemetry_sample(body: TelemetrySampleRequest = None):
-    """Persist one authenticated ESP32 sample without duplicating retries."""
+def create_telemetry_reading(body: TelemetryReadingRequest = None):
+    """Authenticate, validate and persist one idempotent ESP32 reading."""
     if not request.is_json:
         return jsonify({"error": "Content-Type must be application/json"}), 415
     request_data = request.get_json(silent=True)
     if request_data is None:
         return jsonify({"error": "Invalid JSON request body"}), 400
-    if isinstance(request_data, dict) and not request_data.get("device_uid"):
-        return jsonify({"error": "Missing device_uid"}), 401
 
     try:
-        sample_request = TelemetrySampleRequest.model_validate(request_data)
+        reading = TelemetryReadingRequest.model_validate(request_data)
     except ValidationError:
-        return jsonify({"error": "Invalid telemetry sample request"}), 400
+        return jsonify({"error": "Invalid reading payload"}), 400
 
-    api_key = request.headers.get("X-API-Key")
-    if not api_key:
-        return jsonify({"error": "Missing X-API-Key"}), 401
+    device_key = request.headers.get("X-Device-Key")
+    if not device_key:
+        return jsonify({"error": "Missing X-Device-Key"}), 401
 
+    recorded_at = (
+        datetime.fromtimestamp(reading.captured_at, UTC)
+        if reading.captured_at > 0
+        else None
+    )
     try:
         result = current_app.extensions["telemetry_service"].record_sample(
-            sample_request.device_uid,
-            sample_request.event_id,
-            sample_request.freezer_temperature,
-            sample_request.ambient_temperature,
-            sample_request.ambient_humidity,
-            sample_request.interior_light_lux,
-            sample_request.door_open,
-            sample_request.humidity_critical,
-            sample_request.general_alert,
-            sample_request.recorded_at,
-            api_key,
+            reading.device_id,
+            reading.reading_uid,
+            reading.firmware_version,
+            reading.temperature,
+            reading.humidity,
+            reading.light_level,
+            reading.presence,
+            reading.presence_available,
+            reading.sensor_valid,
+            reading.sensor_failures,
+            reading.sequence,
+            reading.uptime_ms,
+            reading.captured_at,
+            recorded_at,
+            device_key,
         )
     except DeviceAuthenticationFailed:
-        return jsonify({"error": "Invalid device_uid or API key"}), 401
+        return jsonify({"error": "Invalid deviceId or device key"}), 401
     except TelemetryEventConflict:
-        return jsonify({"error": "event_id has already been used for different telemetry"}), 409
-    except (TypeError, ValueError):
-        return jsonify({"error": "Invalid telemetry sample data"}), 400
+        return jsonify({"error": "readingUid has already been used for different telemetry"}), 409
+    except (TypeError, ValueError, OverflowError, OSError):
+        return jsonify({"error": "Invalid reading payload"}), 400
 
     sample = result.sample
-    return jsonify(
-        {
-            "id": sample.id,
-            "device_uid": sample.submitting_device.device_uid,
-            "event_id": sample.event_id.value,
-            "freezer_temperature": sample.freezer_temperature,
-            "ambient_temperature": sample.ambient_temperature,
-            "ambient_humidity": sample.ambient_humidity,
-            "interior_light_lux": sample.interior_light_lux,
-            "door_open": sample.door_open,
-            "humidity_critical": sample.humidity_critical,
-            "general_alert": sample.general_alert,
-            "recorded_at": sample.recorded_at.value.isoformat().replace("+00:00", "Z"),
-        }
-    ), 201 if result.created else 200
+    directives = current_app.extensions["edge_control_service"].evaluate_reading(sample)
+    return jsonify({
+        "id": sample.id,
+        "deviceId": sample.submitting_device.device_uid,
+        "readingUid": sample.event_id.value,
+        "accepted": True,
+        **directives.as_response(),
+    }), 201 if result.created else 200
+
+
+@telemetry_api.post(
+    "/edge/api/v1/button-events",
+    summary="Toggle local maintenance through an ESP32 long press",
+    security=DEVICE_KEY_SECURITY,
+    responses={200: ErrorResponse, 400: ErrorResponse, 401: ErrorResponse, 415: ErrorResponse},
+)
+@document_without_runtime_validation
+def create_button_event(body: ButtonEventRequest = None):
+    """Toggle the shared BUTTON maintenance window and enqueue its cloud event."""
+    if not request.is_json:
+        return jsonify({"error": "Content-Type must be application/json"}), 415
+    request_data = request.get_json(silent=True)
+    if request_data is None:
+        return jsonify({"error": "Invalid JSON request body"}), 400
+    try:
+        event = ButtonEventRequest.model_validate(request_data)
+    except ValidationError:
+        return jsonify({"error": "Invalid button event payload"}), 400
+    device_key = request.headers.get("X-Device-Key")
+    if not device_key:
+        return jsonify({"error": "Missing X-Device-Key"}), 401
+    telemetry_service = current_app.extensions["telemetry_service"]
+    if not telemetry_service.is_authenticated(event.device_id, device_key):
+        return jsonify({"error": "Invalid deviceId or device key"}), 401
+    try:
+        response, replayed = current_app.extensions["edge_control_service"].process_button_event(
+            event.device_id, event.event_uid
+        )
+    except ValueError as error:
+        return jsonify({"error": str(error)}), 409
+    return jsonify({**response, "idempotentReplay": replayed}), 200
+
+
+@telemetry_api.post(
+    "/edge/api/v1/maintenance",
+    summary="Set a local maintenance window from the technician mobile app",
+    security=EDGE_GRANT_SECURITY,
+    responses={200: TelemetryReadingResponse, 401: ErrorResponse, 409: ErrorResponse},
+)
+@document_without_runtime_validation
+def set_maintenance(body: MaintenanceCommandRequest = None):
+    request_data, error_response = _command_request(MaintenanceCommandRequest)
+    if error_response is not None:
+        return error_response
+    command = request_data
+    return _technician_command(
+        command.command_uid,
+        lambda grant: current_app.extensions["technician_command_service"].set_maintenance(
+            command.device_id, command.command_uid, grant, command.active
+        ),
+    )
+
+
+@telemetry_api.post(
+    "/edge/api/v1/buzzer/mute",
+    summary="Mute or restore the local buzzer from the technician mobile app",
+    security=EDGE_GRANT_SECURITY,
+    responses={200: TelemetryReadingResponse, 401: ErrorResponse, 409: ErrorResponse},
+)
+@document_without_runtime_validation
+def set_buzzer_mute(body: BuzzerMuteCommandRequest = None):
+    request_data, error_response = _command_request(BuzzerMuteCommandRequest)
+    if error_response is not None:
+        return error_response
+    command = request_data
+    return _technician_command(
+        command.command_uid,
+        lambda grant: current_app.extensions["technician_command_service"].set_buzzer_muted(
+            command.device_id, command.command_uid, grant, command.muted
+        ),
+    )
+
+
+@telemetry_api.post(
+    "/edge/api/v1/signal-tests",
+    summary="Request one local ESP32 signal test from the technician mobile app",
+    security=EDGE_GRANT_SECURITY,
+    responses={200: TelemetryReadingResponse, 401: ErrorResponse, 409: ErrorResponse},
+)
+@document_without_runtime_validation
+def request_signal_test(body: SignalTestCommandRequest = None):
+    request_data, error_response = _command_request(SignalTestCommandRequest)
+    if error_response is not None:
+        return error_response
+    command = request_data
+    return _technician_command(
+        command.command_uid,
+        lambda grant: current_app.extensions["technician_command_service"].request_signal_test(
+            command.device_id, command.command_uid, grant
+        ),
+    )
+
+
+def _command_request(model):
+    if not request.is_json:
+        return None, (jsonify({"error": "Content-Type must be application/json"}), 415)
+    request_data = request.get_json(silent=True)
+    if request_data is None:
+        return None, (jsonify({"error": "Invalid JSON request body"}), 400)
+    try:
+        return model.model_validate(request_data), None
+    except ValidationError:
+        return None, (jsonify({"error": "Invalid technician command"}), 400)
+
+
+def _technician_command(command_uid: str, operation):
+    grant = request.headers.get("X-Edge-Grant")
+    if not grant:
+        return jsonify({"error": "Missing X-Edge-Grant"}), 401
+    try:
+        response, replayed = operation(grant)
+    except EdgeGrantDenied as error:
+        return jsonify({"error": str(error)}), 401
+    except CommandConflict as error:
+        return jsonify({"error": str(error)}), 409
+    return jsonify({"commandUid": command_uid, "idempotentReplay": replayed, **response}), 200

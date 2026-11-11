@@ -5,7 +5,7 @@ from flask_openapi3 import APIBlueprint
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from shared.interfaces.openapi import (
-    API_KEY_SECURITY,
+    DEVICE_KEY_SECURITY,
     AuthenticationResponse,
     ErrorResponse,
     IAM_TAG,
@@ -27,12 +27,12 @@ class AuthenticationRequest(BaseModel):
 @iam_api.post(
     "/api/v1/iam/authentications",
     summary="Authenticate an ESP32 locally",
-    security=API_KEY_SECURITY,
+    security=DEVICE_KEY_SECURITY,
     responses={200: AuthenticationResponse, 400: ErrorResponse, 401: ErrorResponse, 415: ErrorResponse},
 )
 @document_without_runtime_validation
 def authenticate_device(body: AuthenticationRequest = None):
-    """Authenticate an ESP32 through its UID and X-API-Key header."""
+    """Authenticate an ESP32 through its UID and X-Device-Key header."""
     if not request.is_json:
         return jsonify({"error": "Content-Type must be application/json"}), 415
     request_data = request.get_json(silent=True)
@@ -43,9 +43,9 @@ def authenticate_device(body: AuthenticationRequest = None):
     except ValidationError:
         return jsonify({"error": "Invalid authentication request"}), 400
 
-    api_key = request.headers.get("X-API-Key")
+    api_key = request.headers.get("X-Device-Key")
     if not api_key:
-        return jsonify({"error": "Missing X-API-Key"}), 401
+        return jsonify({"error": "Missing X-Device-Key"}), 401
 
     service = current_app.extensions["iam_authentication_service"]
     if not service.authenticate(authentication_request.device_uid, api_key):

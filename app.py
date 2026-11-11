@@ -20,9 +20,14 @@ from synchronization.application.services import TelemetrySynchronizationService
 from synchronization.application.worker import SynchronizationWorker
 from synchronization.infrastructure.cloud_gateway import IceTrackCloudGateway
 from synchronization.infrastructure.repositories import SynchronizationRepository
+from synchronization.infrastructure.repositories import EdgeConfigurationRepository
 from synchronization.interfaces.services import synchronization_api
 from telemetry.application.services import TelemetryApplicationService
+from telemetry.application.control_services import EdgeControlService
+from telemetry.application.technician_services import TechnicianCommandService
 from telemetry.integration.iam_anti_corruption_layer import IamAntiCorruptionLayer
+from telemetry.infrastructure.repositories import TelemetryRepository
+from telemetry.infrastructure.control_repository import EdgeControlRepository
 from telemetry.interfaces.services import telemetry_api
 
 
@@ -47,15 +52,26 @@ def create_app() -> OpenAPI:
     init_db()
     device_repository = DeviceRepository()
     device_repository.migrate_schema()
+    TelemetryRepository().migrate_schema()
     synchronization_repository = SynchronizationRepository()
     synchronization_repository.migrate_schema()
+    control_repository = EdgeControlRepository()
+    control_repository.migrate_schema()
     iam_authentication_service = AuthApplicationService(device_repository)
     app.extensions["iam_authentication_service"] = iam_authentication_service
     app.extensions["telemetry_service"] = TelemetryApplicationService(
         IamAntiCorruptionLayer(iam_authentication_service)
     )
+    configuration_repository = EdgeConfigurationRepository()
+    edge_control_service = EdgeControlService(control_repository, configuration_repository)
+    app.extensions["edge_control_service"] = edge_control_service
+    app.extensions["technician_command_service"] = TechnicianCommandService(
+        configuration_repository, control_repository, edge_control_service
+    )
     synchronization_service = TelemetrySynchronizationService(
         synchronization_repository,
+        configuration_repository,
+        control_repository,
         IceTrackCloudGateway(
             app.config["CLOUD_API_BASE_URL"],
             app.config["EDGE_DEVICE_API_KEY"],
@@ -63,6 +79,7 @@ def create_app() -> OpenAPI:
         ),
         app.config["SYNC_BATCH_SIZE"],
         app.config["SYNC_ENABLED"],
+        app.config["EDGE_DEVICE_UID"],
     )
     app.extensions["telemetry_synchronization_service"] = synchronization_service
     app.register_api(iam_api)

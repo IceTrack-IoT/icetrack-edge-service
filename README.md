@@ -58,9 +58,9 @@ Con el servicio ejecutándose, abre:
 - Swagger UI: `http://127.0.0.1:5000/docs/swagger`
 - Especificación OpenAPI JSON: `http://127.0.0.1:5000/docs/openapi.json`
 
-Para los endpoints protegidos, pulsa **Authorize**, ingresa únicamente el valor de
-la API key (en desarrollo: `local-development-only-key`) y confirma. Swagger
-enviará el header `X-API-Key` en las solicitudes correspondientes.
+Para los endpoints locales protegidos, pulsa **Authorize**, ingresa únicamente el
+valor de la clave del dispositivo (en desarrollo: `local-development-only-key`) y
+confirma. Swagger enviará el header `X-Device-Key` en las solicitudes correspondientes.
 
 ## Endpoints principales
 
@@ -68,9 +68,19 @@ enviará el header `X-API-Key` en las solicitudes correspondientes.
 | --- | --- | --- |
 | `GET` | `/api/v1/status` | Verifica que el servicio esté disponible. |
 | `POST` | `/api/v1/iam/authentications` | Autentica localmente al ESP32. |
-| `POST` | `/api/v1/telemetry/samples` | Guarda una lectura de sensores. |
+| `POST` | `/edge/api/v1/readings` | Guarda una lectura del contrato actual del ESP32. |
+| `POST` | `/edge/api/v1/button-events` | Activa o cierra el modo mantenimiento mediante pulsación larga. |
+| `POST` | `/edge/api/v1/maintenance` | Activa o cierra mantenimiento desde la aplicación técnica; requiere `X-Edge-Grant`. |
+| `POST` | `/edge/api/v1/buzzer/mute` | Silencia o restaura el buzzer; requiere `X-Edge-Grant`. |
+| `POST` | `/edge/api/v1/signal-tests` | Solicita una prueba de señal al ESP32; requiere `X-Edge-Grant`. |
 | `GET` | `/api/v1/synchronization/status` | Consulta el estado de la cola local. |
 | `POST` | `/api/v1/synchronization/attempts` | Ejecuta un intento manual de sincronización. |
 
 No uses la clave de desarrollo fuera de tu entorno local. Para producción, define
 las variables reales en el entorno de despliegue y conserva `SEED_EDGE_DEVICE=false`.
+
+Los comandos técnicos son idempotentes: el cliente debe enviar un `commandUid`
+único y reutilizarlo solamente al reintentar exactamente la misma solicitud. El
+Edge valida `X-Edge-Grant` contra los hashes y fechas de expiración descargados
+desde el backend central. Por ello, el Edge debe haberse sincronizado al menos
+una vez antes de aceptar un comando técnico sin conexión a Internet.

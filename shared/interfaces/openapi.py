@@ -14,14 +14,21 @@ SYNCHRONIZATION_TAG = Tag(
     name="Synchronization", description="Durable outbox status and cloud delivery controls."
 )
 
-API_KEY_SECURITY = [{"EdgeApiKey": []}]
+DEVICE_KEY_SECURITY = [{"DeviceKey": []}]
+EDGE_GRANT_SECURITY = [{"EdgeGrant": []}]
 API_KEY_SECURITY_SCHEMES = {
-    "EdgeApiKey": {
+    "DeviceKey": {
         "type": "apiKey",
         "in": "header",
-        "name": "X-API-Key",
-        "description": "API key assigned to the ESP32/Edge device after pairing.",
-    }
+        "name": "X-Device-Key",
+        "description": "Local API key assigned to the ESP32 during provisioning.",
+    },
+    "EdgeGrant": {
+        "type": "apiKey",
+        "in": "header",
+        "name": "X-Edge-Grant",
+        "description": "Short-lived technician grant cached from the cloud configuration.",
+    },
 }
 
 
@@ -44,20 +51,17 @@ class AuthenticationResponse(BaseModel):
     authenticated: bool = True
 
 
-class TelemetrySampleResponse(BaseModel):
-    """A telemetry sample accepted by the local durable store."""
+class TelemetryReadingResponse(BaseModel):
+    """A refrigeration reading accepted by the local durable store."""
 
     id: int
-    device_uid: str
-    event_id: str
-    freezer_temperature: float
-    ambient_temperature: float
-    ambient_humidity: float
-    interior_light_lux: float
-    door_open: bool
-    humidity_critical: bool
-    general_alert: bool
-    recorded_at: str
+    deviceId: str
+    readingUid: str
+    accepted: bool = True
+    alarmActive: bool = False
+    buzzerMuted: bool = False
+    signalTest: bool = False
+    maintenanceMode: dict[str, bool]
 
 
 class SynchronizationStatusResponse(BaseModel):
@@ -67,6 +71,9 @@ class SynchronizationStatusResponse(BaseModel):
     pending_batches: int = Field(ge=0)
     failed_batches: int = Field(ge=0)
     synchronized_batches: int = Field(ge=0)
+    pending_events: int = Field(ge=0)
+    failed_events: int = Field(ge=0)
+    synchronized_events: int = Field(ge=0)
 
 
 class SynchronizationAttemptResponse(BaseModel):

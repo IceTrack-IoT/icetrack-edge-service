@@ -24,13 +24,17 @@ class TelemetryApplicationService:
         self,
         device_uid: str,
         event_id: str,
-        freezer_temperature: float,
-        ambient_temperature: float,
-        ambient_humidity: float,
-        interior_light_lux: float,
-        door_open: bool,
-        humidity_critical: bool,
-        general_alert: bool,
+        firmware_version: str,
+        temperature: float,
+        humidity: float,
+        light_level: int | None,
+        presence: bool | None,
+        presence_available: bool,
+        sensor_valid: bool,
+        sensor_failures: int,
+        sequence: int,
+        uptime_ms: int,
+        captured_epoch: int,
         recorded_at: datetime | None,
         api_key: str,
     ) -> TelemetrySaveResult:
@@ -43,13 +47,23 @@ class TelemetryApplicationService:
         sample = TelemetrySample.record(
             device,
             event_id,
-            freezer_temperature,
-            ambient_temperature,
-            ambient_humidity,
-            interior_light_lux,
-            door_open,
-            humidity_critical,
-            general_alert,
+            firmware_version,
+            temperature,
+            humidity,
+            light_level,
+            presence,
+            presence_available,
+            sensor_valid,
+            sensor_failures,
+            sequence,
+            uptime_ms,
+            captured_epoch,
             recorded_at,
         )
         return self._telemetry_repository.save_idempotently(sample)
+
+    def is_authenticated(self, device_uid: str, api_key: str) -> bool:
+        """Check a local device credential for non-telemetry Edge endpoints."""
+        return self._iam_anti_corruption_layer.authenticated_submitting_device(
+            device_uid, api_key
+        ) is not None

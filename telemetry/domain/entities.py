@@ -25,13 +25,17 @@ class TelemetrySample:
     id: int | None
     submitting_device: SubmittingDevice
     event_id: TelemetryEventId
-    freezer_temperature: float
-    ambient_temperature: float
-    ambient_humidity: float
-    interior_light_lux: float
-    door_open: bool
-    humidity_critical: bool
-    general_alert: bool
+    firmware_version: str
+    temperature: float
+    humidity: float
+    light_level: int | None
+    presence: bool | None
+    presence_available: bool
+    sensor_valid: bool
+    sensor_failures: int
+    sequence: int
+    uptime_ms: int
+    captured_epoch: int
     recorded_at: RecordedAt
     received_at: datetime
 
@@ -42,17 +46,33 @@ class TelemetrySample:
             raise TypeError("Telemetry sample requires an authenticated device")
         if not isinstance(self.event_id, TelemetryEventId):
             raise TypeError("Telemetry sample requires an event ID")
-        _validate_number("Freezer temperature", self.freezer_temperature, -80.0, 80.0)
-        _validate_number("Ambient temperature", self.ambient_temperature, -80.0, 80.0)
-        _validate_number("Ambient humidity", self.ambient_humidity, 0.0, 100.0)
-        _validate_number("Interior light", self.interior_light_lux, 0.0, 500_000.0)
+        if not isinstance(self.firmware_version, str) or not self.firmware_version.strip():
+            raise ValueError("Firmware version cannot be empty")
+        if len(self.firmware_version.strip()) > 30:
+            raise ValueError("Firmware version cannot exceed 30 characters")
+        _validate_number("Temperature", self.temperature, 0.0, 50.0)
+        _validate_number("Humidity", self.humidity, 20.0, 90.0)
+        if self.light_level is not None:
+            if isinstance(self.light_level, bool) or not isinstance(self.light_level, int):
+                raise TypeError("Light level must be an integer")
+            if not 0 <= self.light_level <= 100:
+                raise ValueError("Light level must be between 0 and 100")
+        if self.presence is not None and not isinstance(self.presence, bool):
+            raise TypeError("Presence must be boolean when available")
         for label, value in (
-            ("Door-open flag", self.door_open),
-            ("Humidity-critical flag", self.humidity_critical),
-            ("General-alert flag", self.general_alert),
+            ("Presence-available flag", self.presence_available),
+            ("Sensor-valid flag", self.sensor_valid),
         ):
             if not isinstance(value, bool):
                 raise TypeError(f"{label} must be boolean")
+        for label, value in (
+            ("Sensor failures", self.sensor_failures),
+            ("Sequence", self.sequence),
+            ("Uptime", self.uptime_ms),
+            ("Captured epoch", self.captured_epoch),
+        ):
+            if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+                raise ValueError(f"{label} must be a non-negative integer")
         if not isinstance(self.recorded_at, RecordedAt):
             raise TypeError("Telemetry sample requires a recorded timestamp")
         if not isinstance(self.received_at, datetime):
@@ -66,13 +86,17 @@ class TelemetrySample:
         cls,
         submitting_device: SubmittingDevice,
         event_id: str,
-        freezer_temperature: float,
-        ambient_temperature: float,
-        ambient_humidity: float,
-        interior_light_lux: float,
-        door_open: bool,
-        humidity_critical: bool,
-        general_alert: bool,
+        firmware_version: str,
+        temperature: float,
+        humidity: float,
+        light_level: int | None,
+        presence: bool | None,
+        presence_available: bool,
+        sensor_valid: bool,
+        sensor_failures: int,
+        sequence: int,
+        uptime_ms: int,
+        captured_epoch: int,
         recorded_at: datetime | None,
     ) -> "TelemetrySample":
         """Create a valid local sample, assigning Edge UTC time when absent."""
@@ -81,13 +105,17 @@ class TelemetrySample:
             id=None,
             submitting_device=submitting_device,
             event_id=TelemetryEventId(event_id),
-            freezer_temperature=float(freezer_temperature),
-            ambient_temperature=float(ambient_temperature),
-            ambient_humidity=float(ambient_humidity),
-            interior_light_lux=float(interior_light_lux),
-            door_open=door_open,
-            humidity_critical=humidity_critical,
-            general_alert=general_alert,
+            firmware_version=firmware_version,
+            temperature=float(temperature),
+            humidity=float(humidity),
+            light_level=light_level,
+            presence=presence,
+            presence_available=presence_available,
+            sensor_valid=sensor_valid,
+            sensor_failures=sensor_failures,
+            sequence=sequence,
+            uptime_ms=uptime_ms,
+            captured_epoch=captured_epoch,
             recorded_at=RecordedAt(observed_at),
             received_at=datetime.now(UTC),
         )
@@ -97,13 +125,17 @@ class TelemetrySample:
         return (
             self.submitting_device == other.submitting_device
             and self.event_id == other.event_id
-            and self.freezer_temperature == other.freezer_temperature
-            and self.ambient_temperature == other.ambient_temperature
-            and self.ambient_humidity == other.ambient_humidity
-            and self.interior_light_lux == other.interior_light_lux
-            and self.door_open == other.door_open
-            and self.humidity_critical == other.humidity_critical
-            and self.general_alert == other.general_alert
+            and self.firmware_version == other.firmware_version
+            and self.temperature == other.temperature
+            and self.humidity == other.humidity
+            and self.light_level == other.light_level
+            and self.presence == other.presence
+            and self.presence_available == other.presence_available
+            and self.sensor_valid == other.sensor_valid
+            and self.sensor_failures == other.sensor_failures
+            and self.sequence == other.sequence
+            and self.uptime_ms == other.uptime_ms
+            and self.captured_epoch == other.captured_epoch
             and self.recorded_at == other.recorded_at
         )
 
