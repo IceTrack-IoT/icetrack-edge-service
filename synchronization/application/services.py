@@ -144,5 +144,9 @@ class TelemetrySynchronizationService:
                 hysteresis_margin_celsius=cloud_configuration.hysteresis_margin_celsius,
                 missed_sync_windows_for_offline=cloud_configuration.missed_sync_windows_for_offline,
                 grants_json=json.dumps(cloud_configuration.grants, separators=(",", ":")),
+                door_open_light_threshold_percent=cloud_configuration.door_open_light_threshold_percent,
+                door_open_alert_minutes=cloud_configuration.door_open_alert_minutes,
+                light_debounce_seconds=cloud_configuration.light_debounce_seconds,
+                calibration_offset_celsius=cloud_configuration.calibration_offset_celsius,
             )
         ), None

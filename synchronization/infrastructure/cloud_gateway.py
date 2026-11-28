@@ -24,6 +24,10 @@ class CloudConfiguration:
     hysteresis_margin_celsius: float
     missed_sync_windows_for_offline: int
     grants: list[dict[str, object]]
+    door_open_light_threshold_percent: int = 30
+    door_open_alert_minutes: int = 3
+    light_debounce_seconds: int = 5
+    calibration_offset_celsius: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -79,6 +83,14 @@ class IceTrackCloudGateway:
                         response["missed_sync_windows_for_offline"]
                     ),
                     grants=list(response.get("grants", [])),
+                    door_open_light_threshold_percent=int(
+                        response.get("door_open_light_threshold_percent", 30)
+                    ),
+                    door_open_alert_minutes=int(response.get("door_open_alert_minutes", 3)),
+                    light_debounce_seconds=int(response.get("light_debounce_seconds", 5)),
+                    calibration_offset_celsius=float(
+                        response.get("calibration_offset_celsius", 0.0)
+                    ),
                 ),
             )
         except (KeyError, TypeError, ValueError) as error:
@@ -120,6 +132,15 @@ class IceTrackCloudGateway:
             payload["origin"] = event.origin
         if event.closure_reason is not None:
             payload["closure_reason"] = event.closure_reason
+        if event.reason is not None:
+            payload["reason"] = event.reason
+        if event.duration_seconds is not None:
+            payload["duration_seconds"] = event.duration_seconds
+        if event.event_type.startswith("DOOR_"):
+            # A null presence means "not available", never "nobody was there"
+            payload["presence_detected"] = event.presence_detected
+        if event.during_maintenance is not None:
+            payload["during_maintenance"] = event.during_maintenance
         self._request("POST", "/api/v1/telemetry/events", payload=payload)
 
     def _request(

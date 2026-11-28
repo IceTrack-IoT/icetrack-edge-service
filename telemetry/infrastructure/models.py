@@ -42,6 +42,9 @@ class TelemetrySampleModel(Model):
     sequence = IntegerField(null=True)
     uptime_ms = IntegerField(null=True)
     captured_epoch = IntegerField(null=True)
+    calibrated_temperature = DoubleField(null=True)
+    under_maintenance = BooleanField(null=True)
+    applied_config_version = IntegerField(null=True)
 
     class Meta:
         database = db
@@ -64,6 +67,22 @@ class EdgeRuntimeStateModel(Model):
     maintenance_expires_at = DateTimeField(null=True)
     buzzer_muted = BooleanField(default=False)
     signal_test_pending = BooleanField(default=False)
+    invalid_reading_streak = IntegerField(default=0)
+    valid_reading_streak = IntegerField(default=0)
+    sensor_fault_active = BooleanField(default=False)
+    sensor_fault_reason = CharField(max_length=24, null=True)
+    sensor_fault_value_changed = BooleanField(default=False)
+    frozen_reading_streak = IntegerField(default=0)
+    frozen_context_changed = BooleanField(default=False)
+    last_valid_temperature = DoubleField(null=True)
+    last_valid_humidity = DoubleField(null=True)
+    last_light_level = IntegerField(null=True)
+    last_presence = BooleanField(null=True)
+    light_above_since = DateTimeField(null=True)
+    door_open = BooleanField(default=False)
+    door_opened_at = DateTimeField(null=True)
+    door_presence_detected = BooleanField(null=True)
+    door_alert_raised = BooleanField(default=False)
     updated_at = DateTimeField()
 
     class Meta:
@@ -109,6 +128,10 @@ class EdgeEventOutboxModel(Model):
     peak_temperature_celsius = DoubleField(null=True)
     origin = CharField(max_length=12, null=True)
     closure_reason = CharField(max_length=32, null=True)
+    reason = CharField(max_length=32, null=True)
+    duration_seconds = IntegerField(null=True)
+    presence_detected = BooleanField(null=True)
+    during_maintenance = BooleanField(null=True)
     status = CharField(max_length=16, index=True)
     sync_attempts = IntegerField(default=0)
     last_sync_error = CharField(max_length=500, null=True)

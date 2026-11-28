@@ -30,6 +30,9 @@ class TelemetryRepository:
             "sequence": "INTEGER NULL",
             "uptime_ms": "INTEGER NULL",
             "captured_epoch": "INTEGER NULL",
+            "calibrated_temperature": "REAL NULL",
+            "under_maintenance": "BOOLEAN NULL",
+            "applied_config_version": "INTEGER NULL",
         }
         with database.atomic():
             for column, definition in additions.items():
@@ -37,6 +40,30 @@ class TelemetryRepository:
                     database.execute_sql(
                         f'ALTER TABLE "telemetry_samples" ADD COLUMN "{column}" {definition}'
                     )
+
+    def annotate_evaluation(
+        self,
+        sample_id: int,
+        calibrated_temperature: float | None,
+        under_maintenance: bool,
+        applied_config_version: int | None,
+    ) -> None:
+        """Keep the edge evaluation next to the original reading for auditing."""
+        TelemetrySampleModel.update(
+            calibrated_temperature=calibrated_temperature,
+            under_maintenance=under_maintenance,
+            applied_config_version=applied_config_version,
+        ).where(TelemetrySampleModel.id == sample_id).execute()
+
+    @staticmethod
+    def latest_sample_row(device_uid: str) -> TelemetrySampleModel | None:
+        """Return the most recent stored reading of a device."""
+        return (
+            TelemetrySampleModel.select()
+            .where(TelemetrySampleModel.device_uid == device_uid)
+            .order_by(TelemetrySampleModel.id.desc())
+            .first()
+        )
 
     def save_idempotently(self, sample: TelemetrySample) -> TelemetrySaveResult:
         """Insert a sample or resolve a semantically identical retry."""

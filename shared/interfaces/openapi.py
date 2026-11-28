@@ -61,7 +61,28 @@ class TelemetryReadingResponse(BaseModel):
     alarmActive: bool = False
     buzzerMuted: bool = False
     signalTest: bool = False
-    maintenanceMode: dict[str, bool]
+    maintenanceMode: dict[str, bool | str]
+
+
+class DeviceStatusEntry(BaseModel):
+    """Local status of one device as known by the Edge."""
+
+    deviceId: str
+    lastReading: dict[str, object] | None = None
+    receivedAt: str | None = None
+    localExcursionOpen: bool = False
+    pendingRecords: int = Field(ge=0)
+    appliedConfigVersion: int | None = None
+    maintenanceMode: dict[str, bool | str]
+    sensorFault: dict[str, bool | str | None]
+    door: dict[str, bool | str | None]
+
+
+class DeviceStatusResponse(BaseModel):
+    """Local device status returned to the technician without WAN access."""
+
+    cloudSyncStatus: str
+    devices: list[DeviceStatusEntry]
 
 
 class SynchronizationStatusResponse(BaseModel):

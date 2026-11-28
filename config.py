@@ -23,6 +23,11 @@ class AppConfig(TypedDict):
     SYNC_TIMEOUT_SECONDS: int
     HOST: str
     PORT: int
+    EDGE_SEED_MIN_CELSIUS: float
+    EDGE_SEED_MAX_CELSIUS: float
+    EDGE_SEED_SUSTAINED_MINUTES: int
+    EDGE_SEED_TECHNICIAN_GRANT: str | None
+    EDGE_SEED_DOOR_LIGHT_THRESHOLD_PERCENT: int
 
 
 def load_config(project_root: Path) -> AppConfig:
@@ -93,6 +98,21 @@ def load_config(project_root: Path) -> AppConfig:
     if sync_enabled and not edge_device_api_key:
         raise ValueError("EDGE_DEVICE_API_KEY is required when synchronization is enabled")
 
+    seed_min_celsius = _float("EDGE_SEED_MIN_CELSIUS", values.get("EDGE_SEED_MIN_CELSIUS", "2"))
+    seed_max_celsius = _float("EDGE_SEED_MAX_CELSIUS", values.get("EDGE_SEED_MAX_CELSIUS", "8"))
+    if seed_min_celsius >= seed_max_celsius:
+        raise ValueError("EDGE_SEED_MIN_CELSIUS must be lower than EDGE_SEED_MAX_CELSIUS")
+    seed_sustained_minutes = _positive_int(
+        "EDGE_SEED_SUSTAINED_MINUTES", values.get("EDGE_SEED_SUSTAINED_MINUTES", "2")
+    )
+    seed_technician_grant = values.get("EDGE_SEED_TECHNICIAN_GRANT", "").strip() or None
+    seed_door_threshold = _positive_int(
+        "EDGE_SEED_DOOR_LIGHT_THRESHOLD_PERCENT",
+        values.get("EDGE_SEED_DOOR_LIGHT_THRESHOLD_PERCENT", "30"),
+    )
+    if seed_door_threshold > 100:
+        raise ValueError("EDGE_SEED_DOOR_LIGHT_THRESHOLD_PERCENT must be between 1 and 100")
+
     return {
         "APP_ENV": environment_name,
         "DEBUG": debug,
@@ -107,7 +127,19 @@ def load_config(project_root: Path) -> AppConfig:
         "SYNC_TIMEOUT_SECONDS": sync_timeout_seconds,
         "HOST": host,
         "PORT": port,
+        "EDGE_SEED_MIN_CELSIUS": seed_min_celsius,
+        "EDGE_SEED_MAX_CELSIUS": seed_max_celsius,
+        "EDGE_SEED_SUSTAINED_MINUTES": seed_sustained_minutes,
+        "EDGE_SEED_TECHNICIAN_GRANT": seed_technician_grant,
+        "EDGE_SEED_DOOR_LIGHT_THRESHOLD_PERCENT": seed_door_threshold,
     }
+
+
+def _float(name: str, value: str) -> float:
+    try:
+        return float(value)
+    except ValueError as error:
+        raise ValueError(f"{name} must be a number") from error
 
 
 def _as_bool(name: str, value: str) -> bool:

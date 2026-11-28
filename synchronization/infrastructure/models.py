@@ -55,6 +55,10 @@ class EdgeConfigurationModel(Model):
     hysteresis_margin_celsius = DoubleField()
     missed_sync_windows_for_offline = IntegerField()
     grants_json = TextField(default="[]")
+    door_open_light_threshold_percent = IntegerField(default=30)
+    door_open_alert_minutes = IntegerField(default=3)
+    light_debounce_seconds = IntegerField(default=5)
+    calibration_offset_celsius = DoubleField(default=0.0)
     updated_at = DateTimeField()
 
     class Meta:

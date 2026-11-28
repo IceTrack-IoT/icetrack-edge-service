@@ -3,12 +3,20 @@
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 
-from synchronization.infrastructure.repositories import EdgeConfigurationRepository
+from synchronization.infrastructure.repositories import (
+    EdgeConfiguration,
+    EdgeConfigurationRepository,
+)
 from telemetry.domain.entities import TelemetrySample
 from telemetry.infrastructure.control_repository import (
     EdgeControlRepository,
     EdgeRuntimeState,
 )
+from telemetry.infrastructure.repositories import TelemetryRepository
+
+
+INVALID_READINGS = "INVALID_READINGS"
+FROZEN_VALUE = "FROZEN_VALUE"
 
 
 @dataclass(frozen=True)
@@ -48,30 +56,46 @@ class ButtonResult:
 
 
 class EdgeControlService:
-    """Evaluate thermal excursions and maintain local hardware state without WAN access."""
+    """Evaluate readings and maintain local hardware state without WAN access.
+
+    Every reading goes through three local evaluations, all persisted so they survive
+    restarts and WAN outages:
+
+    - Probe health: consecutive invalid readings or a value frozen while the rest of the
+      reading changes open a sensor fault; valid readings close it.
+    - Door: a light level above the configured threshold for the debounce time opens a
+      door episode; its presence context, its duration and an over-limit notice are
+      queued for the cloud.
+    - Thermal excursion: calibrated temperature against the configured range, with the
+      sustained time, the hysteresis margin, maintenance windows and their safety limit.
+    """
 
     BUTTON_WINDOW = timedelta(minutes=30)
+    APP_WINDOW = timedelta(hours=2)
     MAX_BUTTON_ACTIVATIONS_PER_DAY = 3
+    SAFETY_LIMIT_CELSIUS = 5.0
+    SENSOR_FAULT_READINGS = 3
+    SENSOR_RECOVERY_READINGS = 3
+    FROZEN_READINGS = 180
 
     def __init__(
         self,
         control_repository: EdgeControlRepository,
         configuration_repository: EdgeConfigurationRepository,
+        telemetry_repository: TelemetryRepository | None = None,
     ):
         self._control_repository = control_repository
         self._configuration_repository = configuration_repository
+        self._telemetry_repository = telemetry_repository
 
     def evaluate_reading(self, sample: TelemetrySample) -> DeviceDirectives:
-        """Persist local alarm transitions caused by one already-stored sensor reading."""
+        """Persist the local transitions caused by one already-stored reading."""
         now = sample.recorded_at.value
-        state = self._expire_maintenance_if_needed(
-            self._control_repository.get_state(sample.submitting_device.device_uid), now
-        )
-        configuration = self._configuration_repository.get(sample.submitting_device.device_uid)
-        if configuration is None:
-            return self._save_and_direct(state)
+        device_uid = sample.submitting_device.device_uid
+        state = self._expire_maintenance_if_needed(self._control_repository.get_state(device_uid), now)
+        configuration = self._configuration_repository.get(device_uid)
 
-        if state.config_version != configuration.config_version:
+        if configuration is not None and state.config_version != configuration.config_version:
             state = replace(
                 state,
                 config_version=configuration.config_version,
@@ -79,30 +103,25 @@ class EdgeControlService:
                 recovery_started_at=None,
             )
 
-        temperature = sample.temperature
-        if state.maintenance_active:
-            if (
-                state.maintenance_origin == "BUTTON"
-                and (temperature <= configuration.min_celsius - 5
-                     or temperature >= configuration.max_celsius + 5)
-            ):
-                state = self._close_maintenance(state, now, "SAFETY_LIMIT")
-                state = self._open_excursion(state, temperature, now)
-            else:
-                return self._save_and_direct(state)
+        state = self._evaluate_probe(state, sample, now)
+        calibrated_temperature = None
+        under_maintenance = state.maintenance_active
+        if configuration is not None:
+            state = self._evaluate_door(state, sample, now, configuration)
+            calibrated_temperature = round(
+                sample.temperature + configuration.calibration_offset_celsius, 2
+            )
+            # Invalid probe readings carry stale values and never drive the thresholds
+            if sample.sensor_valid:
+                state = self._evaluate_thresholds(state, calibrated_temperature, now, configuration)
 
-        outside = temperature < configuration.min_celsius or temperature > configuration.max_celsius
-        sustained_for = timedelta(minutes=configuration.sustained_excursion_minutes)
-        if not state.excursion_active:
-            if outside:
-                state = replace(state, outside_started_at=state.outside_started_at or now)
-                if now - state.outside_started_at >= sustained_for:
-                    state = self._open_excursion(state, temperature, now)
-            else:
-                state = replace(state, outside_started_at=None)
-        else:
-            state = self._update_open_excursion(state, temperature, now, configuration, sustained_for)
-
+        if self._telemetry_repository is not None and sample.id is not None:
+            self._telemetry_repository.annotate_evaluation(
+                sample.id,
+                calibrated_temperature,
+                under_maintenance,
+                configuration.config_version if configuration is not None else None,
+            )
         return self._save_and_direct(state)
 
     def toggle_button_maintenance(self, device_uid: str, now: datetime | None = None) -> ButtonResult:
@@ -116,6 +135,9 @@ class EdgeControlService:
             self._control_repository.save_state(state)
             return ButtonResult("DEACTIVATED", self._directives_for(state))
         if self._control_repository.button_activations_last_day(device_uid, occurred_at) >= self.MAX_BUTTON_ACTIVATIONS_PER_DAY:
+            self._control_repository.enqueue_event(
+                device_uid, "MAINTENANCE_BUTTON_LIMIT_REACHED", occurred_at, origin="BUTTON"
+            )
             self._control_repository.save_state(state)
             return ButtonResult("REJECTED_DAILY_LIMIT", self._directives_for(state))
         state = replace(
@@ -175,7 +197,7 @@ class EdgeControlService:
                 state,
                 maintenance_active=True,
                 maintenance_origin="APP",
-                maintenance_expires_at=occurred_at + timedelta(hours=2),
+                maintenance_expires_at=occurred_at + self.APP_WINDOW,
             )
         elif state.maintenance_active:
             state = self._close_maintenance(state, occurred_at, "MANUAL_APP")
@@ -203,6 +225,178 @@ class EdgeControlService:
             state = replace(state, signal_test_pending=False)
         self._control_repository.save_state(state)
         return directives
+
+    def _evaluate_probe(self, state: EdgeRuntimeState, sample: TelemetrySample, now: datetime) -> EdgeRuntimeState:
+        """Track invalid and frozen probe readings and open or close the sensor fault."""
+        presence = _presence_value(sample)
+        if not sample.sensor_valid:
+            invalid_streak = state.invalid_reading_streak + 1
+            state = replace(
+                state,
+                invalid_reading_streak=invalid_streak,
+                valid_reading_streak=0,
+                frozen_reading_streak=0,
+                frozen_context_changed=False,
+                last_light_level=sample.light_level,
+                last_presence=presence,
+            )
+            if invalid_streak >= self.SENSOR_FAULT_READINGS and not state.sensor_fault_active:
+                state = self._open_sensor_fault(state, INVALID_READINGS, now)
+            return state
+
+        same_value = (
+            state.last_valid_temperature == sample.temperature
+            and state.last_valid_humidity == sample.humidity
+        )
+        context_changed = (
+            sample.light_level != state.last_light_level or presence != state.last_presence
+        )
+        frozen_streak = state.frozen_reading_streak + 1 if same_value else 0
+        frozen_context_changed = (state.frozen_context_changed or context_changed) if same_value else False
+        value_changed = state.sensor_fault_value_changed or not same_value
+        valid_streak = state.valid_reading_streak + 1
+        if state.sensor_fault_active and state.sensor_fault_reason == FROZEN_VALUE and not value_changed:
+            valid_streak = 0  # A frozen probe only recovers once its value moves again
+
+        state = replace(
+            state,
+            invalid_reading_streak=0,
+            valid_reading_streak=valid_streak,
+            frozen_reading_streak=frozen_streak,
+            frozen_context_changed=frozen_context_changed,
+            sensor_fault_value_changed=value_changed,
+            last_valid_temperature=sample.temperature,
+            last_valid_humidity=sample.humidity,
+            last_light_level=sample.light_level,
+            last_presence=presence,
+        )
+
+        if not state.sensor_fault_active:
+            if frozen_streak >= self.FROZEN_READINGS and frozen_context_changed:
+                state = self._open_sensor_fault(state, FROZEN_VALUE, now)
+        elif valid_streak >= self.SENSOR_RECOVERY_READINGS:
+            self._control_repository.enqueue_event(
+                state.device_uid, "SENSOR_FAULT_CLEARED", now, reason=state.sensor_fault_reason
+            )
+            state = replace(
+                state,
+                sensor_fault_active=False,
+                sensor_fault_reason=None,
+                sensor_fault_value_changed=False,
+                frozen_reading_streak=0,
+                frozen_context_changed=False,
+            )
+        return state
+
+    def _open_sensor_fault(self, state: EdgeRuntimeState, reason: str, now: datetime) -> EdgeRuntimeState:
+        self._control_repository.enqueue_event(
+            state.device_uid, "SENSOR_FAULT_DETECTED", now, reason=reason
+        )
+        return replace(
+            state,
+            sensor_fault_active=True,
+            sensor_fault_reason=reason,
+            sensor_fault_value_changed=False,
+            valid_reading_streak=0,
+        )
+
+    def _evaluate_door(
+        self,
+        state: EdgeRuntimeState,
+        sample: TelemetrySample,
+        now: datetime,
+        configuration: EdgeConfiguration,
+    ) -> EdgeRuntimeState:
+        """Detect door openings from the light level and queue their cloud events."""
+        if sample.light_level is None:
+            return state  # Door state is unavailable without the light sensor
+        presence = _presence_value(sample)
+
+        if sample.light_level < configuration.door_open_light_threshold_percent:
+            if not state.door_open:
+                return replace(state, light_above_since=None)
+            duration = int((now - state.door_opened_at).total_seconds())
+            self._control_repository.enqueue_event(
+                state.device_uid,
+                "DOOR_CLOSED",
+                now,
+                duration_seconds=duration,
+                presence_detected=state.door_presence_detected,
+                during_maintenance=state.maintenance_active,
+            )
+            return replace(
+                state,
+                light_above_since=None,
+                door_open=False,
+                door_opened_at=None,
+                door_presence_detected=None,
+                door_alert_raised=False,
+            )
+
+        above_since = state.light_above_since or now
+        state = replace(state, light_above_since=above_since)
+        if not state.door_open:
+            if now - above_since < timedelta(seconds=configuration.light_debounce_seconds):
+                return state
+            state = replace(
+                state, door_open=True, door_opened_at=above_since, door_presence_detected=presence
+            )
+            self._control_repository.enqueue_event(
+                state.device_uid,
+                "DOOR_OPENED",
+                above_since,
+                presence_detected=presence,
+                during_maintenance=state.maintenance_active,
+            )
+        else:
+            state = replace(
+                state,
+                door_presence_detected=_merge_presence(state.door_presence_detected, presence),
+            )
+
+        if (
+            not state.door_alert_raised
+            and now - state.door_opened_at >= timedelta(minutes=configuration.door_open_alert_minutes)
+        ):
+            self._control_repository.enqueue_event(
+                state.device_uid,
+                "DOOR_OPEN_LIMIT_EXCEEDED",
+                now,
+                duration_seconds=int((now - state.door_opened_at).total_seconds()),
+                presence_detected=state.door_presence_detected,
+                during_maintenance=state.maintenance_active,
+            )
+            state = replace(state, door_alert_raised=True)
+        return state
+
+    def _evaluate_thresholds(
+        self,
+        state: EdgeRuntimeState,
+        temperature: float,
+        now: datetime,
+        configuration: EdgeConfiguration,
+    ) -> EdgeRuntimeState:
+        """Open or close the local excursion with the calibrated temperature."""
+        if state.maintenance_active:
+            distance = _distance_from_range(
+                temperature, configuration.min_celsius, configuration.max_celsius
+            )
+            if state.maintenance_origin == "BUTTON" and distance >= self.SAFETY_LIMIT_CELSIUS:
+                state = self._close_maintenance(state, now, "SAFETY_LIMIT")
+                return self._open_excursion(state, temperature, now)
+            return state
+
+        outside = temperature < configuration.min_celsius or temperature > configuration.max_celsius
+        sustained_for = timedelta(minutes=configuration.sustained_excursion_minutes)
+        if not state.excursion_active:
+            if outside:
+                state = replace(state, outside_started_at=state.outside_started_at or now)
+                if now - state.outside_started_at >= sustained_for:
+                    state = self._open_excursion(state, temperature, now)
+            else:
+                state = replace(state, outside_started_at=None)
+            return state
+        return self._update_open_excursion(state, temperature, now, configuration, sustained_for)
 
     def _update_open_excursion(self, state, temperature, now, configuration, sustained_for):
         peak = state.peak_temperature
@@ -281,6 +475,20 @@ class EdgeControlService:
             maintenance_expires_at=state.maintenance_expires_at,
         )
         return directives
+
+
+def _presence_value(sample: TelemetrySample) -> bool | None:
+    """Return the presence flag, or None when the PIR state is unavailable."""
+    return sample.presence if sample.presence_available else None
+
+
+def _merge_presence(previous: bool | None, current: bool | None) -> bool | None:
+    """Combine presence over a door episode without treating missing data as absence."""
+    if previous is True or current is True:
+        return True
+    if previous is None or current is None:
+        return None
+    return False
 
 
 def _distance_from_range(value: float, minimum: float, maximum: float) -> float:

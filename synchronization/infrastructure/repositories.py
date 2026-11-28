@@ -80,6 +80,22 @@ class SynchronizationRepository:
                         f'ALTER TABLE "telemetry_sync_batches" ADD COLUMN "{column}" {definition}'
                     )
 
+        configuration_columns = {
+            column.name for column in database.get_columns("edge_configurations")
+        }
+        configuration_additions = {
+            "door_open_light_threshold_percent": "INTEGER NOT NULL DEFAULT 30",
+            "door_open_alert_minutes": "INTEGER NOT NULL DEFAULT 3",
+            "light_debounce_seconds": "INTEGER NOT NULL DEFAULT 5",
+            "calibration_offset_celsius": "REAL NOT NULL DEFAULT 0",
+        }
+        with database.atomic():
+            for column, definition in configuration_additions.items():
+                if column not in configuration_columns:
+                    database.execute_sql(
+                        f'ALTER TABLE "edge_configurations" ADD COLUMN "{column}" {definition}'
+                    )
+
     def next_deliverable_batch(
         self, batch_size: int, applied_config_version: int
     ) -> TelemetrySyncBatch | None:
@@ -128,6 +144,25 @@ class SynchronizationRepository:
             next_attempt_at=_next_retry_at(attempts),
         ).where(TelemetrySyncBatchModel.batch_uid == batch_uid).execute()
 
+    def pending_sample_count(self, device_uid: str) -> int:
+        """Count the readings of one device that have not reached the cloud yet."""
+        unbatched = (
+            TelemetrySampleModel.select()
+            .where(
+                (TelemetrySampleModel.device_uid == device_uid)
+                & TelemetrySampleModel.sync_batch_uid.is_null(True)
+            )
+            .count()
+        )
+        batched = sum(
+            row.sample_count
+            for row in TelemetrySyncBatchModel.select(TelemetrySyncBatchModel.sample_count).where(
+                (TelemetrySyncBatchModel.device_uid == device_uid)
+                & (TelemetrySyncBatchModel.status != SYNCHRONIZED)
+            )
+        )
+        return unbatched + batched
+
     def status_counts(self) -> dict[str, int]:
         """Return a compact view of local synchronization backlog health."""
         return {
@@ -162,17 +197,23 @@ class SynchronizationRepository:
             sample for sample in samples if sample.device_uid == device_uid
         ]
         batch_uid = str(uuid4())
+        # Readings flagged invalid by the probe carry stale values; aggregate them only
+        # when the whole batch is invalid, so the batch still has a temperature.
+        valid_samples = [
+            sample for sample in same_device_samples if sample.sensor_valid is not False
+        ] or same_device_samples
+        raw_temperatures = [_raw_temperature(sample) for sample in valid_samples]
         temperatures = [
-            sample.temperature
-            if sample.temperature is not None
-            else sample.freezer_temperature
-            for sample in same_device_samples
+            sample.calibrated_temperature
+            if sample.calibrated_temperature is not None
+            else _raw_temperature(sample)
+            for sample in valid_samples
         ]
         humidities = [
             sample.humidity
             if sample.humidity is not None
             else sample.ambient_humidity
-            for sample in same_device_samples
+            for sample in valid_samples
         ]
         light_levels = [
             sample.light_level
@@ -195,9 +236,9 @@ class SynchronizationRepository:
                 avg_humidity=sum(humidities) / len(humidities),
                 sample_count=len(same_device_samples),
                 recorded_at=max(sample.recorded_at for sample in same_device_samples),
-                raw_min_temperature=min(temperatures),
-                raw_max_temperature=max(temperatures),
-                raw_avg_temperature=sum(temperatures) / len(temperatures),
+                raw_min_temperature=min(raw_temperatures),
+                raw_max_temperature=max(raw_temperatures),
+                raw_avg_temperature=sum(raw_temperatures) / len(raw_temperatures),
                 light_level_max=max(light_levels) if light_levels else None,
                 presence_detected=any(presence_values) if presence_values else None,
                 applied_config_version=applied_config_version,
@@ -234,6 +275,11 @@ class SynchronizationRepository:
         )
 
 
+def _raw_temperature(sample: TelemetrySampleModel) -> float:
+    """Return the probe temperature, falling back to the legacy column."""
+    return sample.temperature if sample.temperature is not None else sample.freezer_temperature
+
+
 def _next_retry_at(attempts: int) -> datetime:
     """Persist bounded exponential backoff with jitter across worker restarts."""
     base_seconds = min(_MAX_RETRY_SECONDS, 5 * (2 ** min(attempts - 1, 6)))
@@ -253,6 +299,10 @@ class EdgeConfiguration:
     hysteresis_margin_celsius: float
     missed_sync_windows_for_offline: int
     grants_json: str
+    door_open_light_threshold_percent: int = 30
+    door_open_alert_minutes: int = 3
+    light_debounce_seconds: int = 5
+    calibration_offset_celsius: float = 0.0
 
 
 class EdgeConfigurationRepository:
@@ -264,29 +314,31 @@ class EdgeConfigurationRepository:
         )
         return self._to_configuration(row) if row is not None else None
 
+    def all(self) -> list[EdgeConfiguration]:
+        """Return the cached configuration of every device served by this Edge."""
+        return [
+            self._to_configuration(row)
+            for row in EdgeConfigurationModel.select().order_by(EdgeConfigurationModel.device_uid)
+        ]
+
     def save(self, configuration: EdgeConfiguration) -> EdgeConfiguration:
-        EdgeConfigurationModel.insert(
-            device_uid=configuration.device_uid,
-            config_version=configuration.config_version,
-            min_celsius=configuration.min_celsius,
-            max_celsius=configuration.max_celsius,
-            sustained_excursion_minutes=configuration.sustained_excursion_minutes,
-            hysteresis_margin_celsius=configuration.hysteresis_margin_celsius,
-            missed_sync_windows_for_offline=configuration.missed_sync_windows_for_offline,
-            grants_json=configuration.grants_json,
-            updated_at=datetime.now(UTC),
-        ).on_conflict(
+        values = {
+            "config_version": configuration.config_version,
+            "min_celsius": configuration.min_celsius,
+            "max_celsius": configuration.max_celsius,
+            "sustained_excursion_minutes": configuration.sustained_excursion_minutes,
+            "hysteresis_margin_celsius": configuration.hysteresis_margin_celsius,
+            "missed_sync_windows_for_offline": configuration.missed_sync_windows_for_offline,
+            "grants_json": configuration.grants_json,
+            "door_open_light_threshold_percent": configuration.door_open_light_threshold_percent,
+            "door_open_alert_minutes": configuration.door_open_alert_minutes,
+            "light_debounce_seconds": configuration.light_debounce_seconds,
+            "calibration_offset_celsius": configuration.calibration_offset_celsius,
+            "updated_at": datetime.now(UTC),
+        }
+        EdgeConfigurationModel.insert(device_uid=configuration.device_uid, **values).on_conflict(
             conflict_target=[EdgeConfigurationModel.device_uid],
-            update={
-                EdgeConfigurationModel.config_version: configuration.config_version,
-                EdgeConfigurationModel.min_celsius: configuration.min_celsius,
-                EdgeConfigurationModel.max_celsius: configuration.max_celsius,
-                EdgeConfigurationModel.sustained_excursion_minutes: configuration.sustained_excursion_minutes,
-                EdgeConfigurationModel.hysteresis_margin_celsius: configuration.hysteresis_margin_celsius,
-                EdgeConfigurationModel.missed_sync_windows_for_offline: configuration.missed_sync_windows_for_offline,
-                EdgeConfigurationModel.grants_json: configuration.grants_json,
-                EdgeConfigurationModel.updated_at: datetime.now(UTC),
-            },
+            update=values,
         ).execute()
         return configuration
 
@@ -301,4 +353,8 @@ class EdgeConfigurationRepository:
             hysteresis_margin_celsius=row.hysteresis_margin_celsius,
             missed_sync_windows_for_offline=row.missed_sync_windows_for_offline,
             grants_json=row.grants_json,
+            door_open_light_threshold_percent=row.door_open_light_threshold_percent,
+            door_open_alert_minutes=row.door_open_alert_minutes,
+            light_debounce_seconds=row.light_debounce_seconds,
+            calibration_offset_celsius=row.calibration_offset_celsius,
         )

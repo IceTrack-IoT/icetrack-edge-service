@@ -9,13 +9,18 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from shared.interfaces.openapi import (
     DEVICE_KEY_SECURITY,
     EDGE_GRANT_SECURITY,
+    DeviceStatusResponse,
     ErrorResponse,
     TELEMETRY_TAG,
     TelemetryReadingResponse,
     document_without_runtime_validation,
 )
 from telemetry.application.errors import DeviceAuthenticationFailed
-from telemetry.application.technician_services import CommandConflict, EdgeGrantDenied
+from telemetry.application.technician_services import (
+    CommandConflict,
+    EdgeGrantDenied,
+    EdgeGrantForbidden,
+)
 from telemetry.domain.errors import TelemetryEventConflict
 
 
@@ -265,8 +270,31 @@ def _technician_command(command_uid: str, operation):
         return jsonify({"error": "Missing X-Edge-Grant"}), 401
     try:
         response, replayed = operation(grant)
+    except EdgeGrantForbidden as error:
+        return jsonify({"error": str(error)}), 403
     except EdgeGrantDenied as error:
         return jsonify({"error": str(error)}), 401
     except CommandConflict as error:
         return jsonify({"error": str(error)}), 409
     return jsonify({"commandUid": command_uid, "idempotentReplay": replayed, **response}), 200
+
+
+@telemetry_api.get(
+    "/edge/api/v1/devices/status",
+    summary="Report the local status of the devices covered by a technician grant",
+    security=EDGE_GRANT_SECURITY,
+    responses={200: DeviceStatusResponse, 401: ErrorResponse, 403: ErrorResponse},
+)
+def get_devices_status():
+    """Return the last reading, open excursion, backlog, configuration and maintenance."""
+    grant = request.headers.get("X-Edge-Grant")
+    if not grant:
+        return jsonify({"error": "Missing X-Edge-Grant"}), 401
+    device_uid = request.args.get("deviceId") or None
+    try:
+        status = current_app.extensions["device_status_service"].status_for_grant(grant, device_uid)
+    except EdgeGrantForbidden as error:
+        return jsonify({"error": str(error)}), 403
+    except EdgeGrantDenied as error:
+        return jsonify({"error": str(error)}), 401
+    return jsonify(status), 200

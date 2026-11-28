@@ -13,6 +13,36 @@ cd D:\IoT-Code\icetrack-edge-service
 La configuración de desarrollo se encuentra en `.env.development`. El servicio se
 inicia, por defecto, en `http://127.0.0.1:5000`.
 
+### Desarrollo sin backend central
+
+Con `SEED_EDGE_DEVICE=true`, además del dispositivo, el Edge crea una configuración
+local (versión `0`) cuando todavía no ha descargado ninguna de la nube. Así evalúa
+umbrales y autoriza comandos técnicos sin `CLOUD_API_BASE_URL`. La primera
+configuración descargada de la nube la reemplaza.
+
+| Variable | Por defecto | Uso |
+| --- | --- | --- |
+| `EDGE_SEED_MIN_CELSIUS` / `EDGE_SEED_MAX_CELSIUS` | `2` / `8` | Rango del equipo. |
+| `EDGE_SEED_SUSTAINED_MINUTES` | `2` | Minutos fuera de rango para abrir la excursión. |
+| `EDGE_SEED_TECHNICIAN_GRANT` | vacío | Grant local de técnico (en desarrollo: `local-development-technician-grant`). |
+| `EDGE_SEED_DOOR_LIGHT_THRESHOLD_PERCENT` | `30` | Nivel de luz (1–100 %) a partir del cual la puerta se considera abierta; se calibra con el sensor real. |
+
+La configuración sembrada se reescribe en cada arranque mientras siga siendo la versión `0`,
+así que un umbral recalibrado se aplica con solo reiniciar el servicio. Una configuración
+descargada de la nube nunca se sobrescribe.
+
+La política de puerta (umbral de luz 30 %, alerta a los 3 min, debounce de 5 s) y el
+desfase de calibración (0 °C) usan sus valores por defecto hasta que la nube envíe
+`door_open_light_threshold_percent`, `door_open_alert_minutes`,
+`light_debounce_seconds` y `calibration_offset_celsius` en `/api/v1/devices/me/config`.
+
+### Conectar el ESP32
+
+- **Wokwi a través de un túnel de Cloudflare**: `cloudflared tunnel --url http://localhost:5000`
+  y usa la URL `https://<nombre>.trycloudflare.com` en el `Provisioning.h` del firmware.
+- **ESP32 físico en la red local**: cambia `HOST=0.0.0.0`, permite el puerto 5000 en el
+  firewall y usa `http://<IP LAN de esta PC>:5000` en el firmware.
+
 ## Ejecutar con Docker
 
 Esto permite instalar el Edge Service en otra laptop, mini-PC o Raspberry Pi que
@@ -73,6 +103,7 @@ confirma. Swagger enviará el header `X-Device-Key` en las solicitudes correspon
 | `POST` | `/edge/api/v1/maintenance` | Activa o cierra mantenimiento desde la aplicación técnica; requiere `X-Edge-Grant`. |
 | `POST` | `/edge/api/v1/buzzer/mute` | Silencia o restaura el buzzer; requiere `X-Edge-Grant`. |
 | `POST` | `/edge/api/v1/signal-tests` | Solicita una prueba de señal al ESP32; requiere `X-Edge-Grant`. |
+| `GET` | `/edge/api/v1/devices/status` | Estado local de los dispositivos del grant (`?deviceId=` opcional); requiere `X-Edge-Grant`. 401 sin grant o inválido, 403 si es de otro equipo. |
 | `GET` | `/api/v1/synchronization/status` | Consulta el estado de la cola local. |
 | `POST` | `/api/v1/synchronization/attempts` | Ejecuta un intento manual de sincronización. |
 
@@ -84,3 +115,24 @@ Los comandos técnicos son idempotentes: el cliente debe enviar un `commandUid`
 Edge valida `X-Edge-Grant` contra los hashes y fechas de expiración descargados
 desde el backend central. Por ello, el Edge debe haberse sincronizado al menos
 una vez antes de aceptar un comando técnico sin conexión a Internet.
+
+## Evaluación local de cada lectura
+
+Cada lectura aceptada se evalúa en el Edge, sin depender de Internet, y los cambios se
+encolan en la Outbox para la nube:
+
+| Evaluación | Regla | Eventos |
+| --- | --- | --- |
+| Excursión térmica | Temperatura calibrada fuera de rango durante `sustained_excursion_minutes`; cierre dentro del margen de histéresis el mismo tiempo. Las lecturas con `sensorValid=false` no se evalúan. | `THERMAL_EXCURSION_DETECTED`, `THERMAL_EXCURSION_NORMALIZED` |
+| Mantenimiento | Ventana única por equipo (BUTTON 30 min, APP 2 h, máximo 3 del botón en 24 h). Una ventana del botón se cancela si la temperatura se aleja 5 °C o más del rango. Las lecturas recibidas durante la ventana quedan marcadas. | `MAINTENANCE_WINDOW_STARTED`, `MAINTENANCE_WINDOW_ENDED`, `MAINTENANCE_BUTTON_LIMIT_REACHED` |
+| Falla del sensor | 3 lecturas inválidas seguidas (`INVALID_READINGS`) o el mismo valor durante 180 lecturas mientras cambian la luz o la presencia (`FROZEN_VALUE`); se resuelve con 3 lecturas válidas. | `SENSOR_FAULT_DETECTED`, `SENSOR_FAULT_CLEARED` |
+| Puerta | Luz sobre el umbral durante el debounce: apertura. Se informa si hubo presencia (`null` si el PIR no estuvo disponible) y si ocurrió durante mantenimiento. | `DOOR_OPENED`, `DOOR_OPEN_LIMIT_EXCEEDED`, `DOOR_CLOSED` |
+
+La lectura original se conserva junto a la temperatura calibrada (`calibrated_temperature`)
+y la versión de configuración aplicada en `telemetry_samples`.
+
+## Pruebas
+
+```powershell
+.\.venv\Scripts\python.exe -m unittest discover -s tests
+```

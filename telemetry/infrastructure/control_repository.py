@@ -1,7 +1,7 @@
 """SQLite persistence adapters for local refrigeration evaluation state and events."""
 
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
 from datetime import UTC, datetime, timedelta
 from random import SystemRandom
 from uuid import uuid4
@@ -37,6 +37,25 @@ class EdgeRuntimeState:
     maintenance_expires_at: datetime | None = None
     buzzer_muted: bool = False
     signal_test_pending: bool = False
+    invalid_reading_streak: int = 0
+    valid_reading_streak: int = 0
+    sensor_fault_active: bool = False
+    sensor_fault_reason: str | None = None
+    sensor_fault_value_changed: bool = False
+    frozen_reading_streak: int = 0
+    frozen_context_changed: bool = False
+    last_valid_temperature: float | None = None
+    last_valid_humidity: float | None = None
+    last_light_level: int | None = None
+    last_presence: bool | None = None
+    light_above_since: datetime | None = None
+    door_open: bool = False
+    door_opened_at: datetime | None = None
+    door_presence_detected: bool | None = None
+    door_alert_raised: bool = False
+
+
+_STATE_FIELDS = tuple(field.name for field in fields(EdgeRuntimeState) if field.name != "device_uid")
 
 
 @dataclass(frozen=True)
@@ -51,6 +70,22 @@ class EdgeEvent:
     peak_temperature_celsius: float | None = None
     origin: str | None = None
     closure_reason: str | None = None
+    reason: str | None = None
+    duration_seconds: int | None = None
+    presence_detected: bool | None = None
+    during_maintenance: bool | None = None
+
+
+_EVENT_DETAIL_FIELDS = (
+    "temperature_celsius",
+    "peak_temperature_celsius",
+    "origin",
+    "closure_reason",
+    "reason",
+    "duration_seconds",
+    "presence_detected",
+    "during_maintenance",
+)
 
 
 @dataclass(frozen=True)
@@ -68,13 +103,44 @@ class EdgeControlRepository:
     """Repository for local runtime state, button quota and event outbox."""
 
     def migrate_schema(self) -> None:
-        """Add retry scheduling to installations created before retry backoff existed."""
+        """Add the columns introduced after the first installations without losing data."""
         database = EdgeEventOutboxModel._meta.database
-        columns = {column.name for column in database.get_columns("edge_event_outbox")}
-        if "next_attempt_at" not in columns:
-            database.execute_sql(
-                'ALTER TABLE "edge_event_outbox" ADD COLUMN "next_attempt_at" DATETIME NULL'
-            )
+        outbox_additions = {
+            "next_attempt_at": "DATETIME NULL",
+            "reason": "VARCHAR(32) NULL",
+            "duration_seconds": "INTEGER NULL",
+            "presence_detected": "BOOLEAN NULL",
+            "during_maintenance": "BOOLEAN NULL",
+        }
+        state_additions = {
+            "invalid_reading_streak": "INTEGER NOT NULL DEFAULT 0",
+            "valid_reading_streak": "INTEGER NOT NULL DEFAULT 0",
+            "sensor_fault_active": "BOOLEAN NOT NULL DEFAULT 0",
+            "sensor_fault_reason": "VARCHAR(24) NULL",
+            "sensor_fault_value_changed": "BOOLEAN NOT NULL DEFAULT 0",
+            "frozen_reading_streak": "INTEGER NOT NULL DEFAULT 0",
+            "frozen_context_changed": "BOOLEAN NOT NULL DEFAULT 0",
+            "last_valid_temperature": "REAL NULL",
+            "last_valid_humidity": "REAL NULL",
+            "last_light_level": "INTEGER NULL",
+            "last_presence": "BOOLEAN NULL",
+            "light_above_since": "DATETIME NULL",
+            "door_open": "BOOLEAN NOT NULL DEFAULT 0",
+            "door_opened_at": "DATETIME NULL",
+            "door_presence_detected": "BOOLEAN NULL",
+            "door_alert_raised": "BOOLEAN NOT NULL DEFAULT 0",
+        }
+        with database.atomic():
+            for table, additions in (
+                ("edge_event_outbox", outbox_additions),
+                ("edge_runtime_states", state_additions),
+            ):
+                columns = {column.name for column in database.get_columns(table)}
+                for column, definition in additions.items():
+                    if column not in columns:
+                        database.execute_sql(
+                            f'ALTER TABLE "{table}" ADD COLUMN "{column}" {definition}'
+                        )
 
     @property
     def database(self):
@@ -87,21 +153,8 @@ class EdgeControlRepository:
         return self._to_state(row) if row is not None else EdgeRuntimeState(device_uid)
 
     def save_state(self, state: EdgeRuntimeState) -> EdgeRuntimeState:
-        now = datetime.now(UTC)
-        values = {
-            "config_version": state.config_version,
-            "excursion_active": state.excursion_active,
-            "excursion_started_at": state.excursion_started_at,
-            "peak_temperature": state.peak_temperature,
-            "outside_started_at": state.outside_started_at,
-            "recovery_started_at": state.recovery_started_at,
-            "maintenance_active": state.maintenance_active,
-            "maintenance_origin": state.maintenance_origin,
-            "maintenance_expires_at": state.maintenance_expires_at,
-            "buzzer_muted": state.buzzer_muted,
-            "signal_test_pending": state.signal_test_pending,
-            "updated_at": now,
-        }
+        values = {name: getattr(state, name) for name in _STATE_FIELDS}
+        values["updated_at"] = datetime.now(UTC)
         EdgeRuntimeStateModel.insert(device_uid=state.device_uid, **values).on_conflict(
             conflict_target=[EdgeRuntimeStateModel.device_uid], update=values
         ).execute()
@@ -165,32 +218,27 @@ class EdgeControlRepository:
         device_uid: str,
         event_type: str,
         occurred_at: datetime,
-        temperature_celsius: float | None = None,
-        peak_temperature_celsius: float | None = None,
-        origin: str | None = None,
-        closure_reason: str | None = None,
+        **details: object,
     ) -> EdgeEvent:
+        """Store one cloud event; details are the optional EdgeEvent fields."""
+        unknown = set(details) - set(_EVENT_DETAIL_FIELDS)
+        if unknown:
+            raise ValueError(f"Unknown event detail fields: {sorted(unknown)}")
         event = EdgeEvent(
             event_uid=str(uuid4()),
             device_uid=device_uid,
             event_type=event_type,
             occurred_at=occurred_at,
-            temperature_celsius=temperature_celsius,
-            peak_temperature_celsius=peak_temperature_celsius,
-            origin=origin,
-            closure_reason=closure_reason,
+            **details,
         )
         EdgeEventOutboxModel.create(
             event_uid=event.event_uid,
             device_uid=event.device_uid,
             event_type=event.event_type,
             occurred_at=event.occurred_at,
-            temperature_celsius=event.temperature_celsius,
-            peak_temperature_celsius=event.peak_temperature_celsius,
-            origin=event.origin,
-            closure_reason=event.closure_reason,
             status=PENDING,
             created_at=datetime.now(UTC),
+            **{name: getattr(event, name) for name in _EVENT_DETAIL_FIELDS},
         )
         return event
 
@@ -233,6 +281,29 @@ class EdgeControlRepository:
             next_attempt_at=_next_retry_at(attempts),
         ).where(EdgeEventOutboxModel.event_uid == event_uid).execute()
 
+    def pending_event_count(self, device_uid: str) -> int:
+        """Count the events of one device that have not reached the cloud yet."""
+        return (
+            EdgeEventOutboxModel.select()
+            .where(
+                (EdgeEventOutboxModel.device_uid == device_uid)
+                & (EdgeEventOutboxModel.status != SYNCHRONIZED)
+            )
+            .count()
+        )
+
+    def events_of_type(self, device_uid: str, event_type: str) -> list[EdgeEvent]:
+        """Return the stored events of one type, oldest first."""
+        return [
+            self._to_event(row)
+            for row in EdgeEventOutboxModel.select()
+            .where(
+                (EdgeEventOutboxModel.device_uid == device_uid)
+                & (EdgeEventOutboxModel.event_type == event_type)
+            )
+            .order_by(EdgeEventOutboxModel.created_at)
+        ]
+
     def status_counts(self) -> dict[str, int]:
         return {
             "pending_events": EdgeEventOutboxModel.select()
@@ -250,17 +321,7 @@ class EdgeControlRepository:
     def _to_state(row: EdgeRuntimeStateModel) -> EdgeRuntimeState:
         return EdgeRuntimeState(
             device_uid=row.device_uid,
-            config_version=row.config_version,
-            excursion_active=row.excursion_active,
-            excursion_started_at=row.excursion_started_at,
-            peak_temperature=row.peak_temperature,
-            outside_started_at=row.outside_started_at,
-            recovery_started_at=row.recovery_started_at,
-            maintenance_active=row.maintenance_active,
-            maintenance_origin=row.maintenance_origin,
-            maintenance_expires_at=row.maintenance_expires_at,
-            buzzer_muted=row.buzzer_muted,
-            signal_test_pending=row.signal_test_pending,
+            **{name: getattr(row, name) for name in _STATE_FIELDS},
         )
 
     @staticmethod
@@ -270,10 +331,7 @@ class EdgeControlRepository:
             device_uid=row.device_uid,
             event_type=row.event_type,
             occurred_at=row.occurred_at,
-            temperature_celsius=row.temperature_celsius,
-            peak_temperature_celsius=row.peak_temperature_celsius,
-            origin=row.origin,
-            closure_reason=row.closure_reason,
+            **{name: getattr(row, name) for name in _EVENT_DETAIL_FIELDS},
         )
 
 

@@ -1,6 +1,9 @@
 """Flask application entry point for the IceTrack Edge Service."""
 
 import atexit
+import hashlib
+import json
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from flask import jsonify
@@ -20,10 +23,14 @@ from synchronization.application.services import TelemetrySynchronizationService
 from synchronization.application.worker import SynchronizationWorker
 from synchronization.infrastructure.cloud_gateway import IceTrackCloudGateway
 from synchronization.infrastructure.repositories import SynchronizationRepository
-from synchronization.infrastructure.repositories import EdgeConfigurationRepository
+from synchronization.infrastructure.repositories import (
+    EdgeConfiguration,
+    EdgeConfigurationRepository,
+)
 from synchronization.interfaces.services import synchronization_api
 from telemetry.application.services import TelemetryApplicationService
 from telemetry.application.control_services import EdgeControlService
+from telemetry.application.status_services import DeviceStatusService
 from telemetry.application.technician_services import TechnicianCommandService
 from telemetry.integration.iam_anti_corruption_layer import IamAntiCorruptionLayer
 from telemetry.infrastructure.repositories import TelemetryRepository
@@ -52,7 +59,8 @@ def create_app() -> OpenAPI:
     init_db()
     device_repository = DeviceRepository()
     device_repository.migrate_schema()
-    TelemetryRepository().migrate_schema()
+    telemetry_repository = TelemetryRepository()
+    telemetry_repository.migrate_schema()
     synchronization_repository = SynchronizationRepository()
     synchronization_repository.migrate_schema()
     control_repository = EdgeControlRepository()
@@ -60,13 +68,24 @@ def create_app() -> OpenAPI:
     iam_authentication_service = AuthApplicationService(device_repository)
     app.extensions["iam_authentication_service"] = iam_authentication_service
     app.extensions["telemetry_service"] = TelemetryApplicationService(
-        IamAntiCorruptionLayer(iam_authentication_service)
+        IamAntiCorruptionLayer(iam_authentication_service), telemetry_repository
     )
     configuration_repository = EdgeConfigurationRepository()
-    edge_control_service = EdgeControlService(control_repository, configuration_repository)
+    edge_control_service = EdgeControlService(
+        control_repository, configuration_repository, telemetry_repository
+    )
     app.extensions["edge_control_service"] = edge_control_service
-    app.extensions["technician_command_service"] = TechnicianCommandService(
+    technician_command_service = TechnicianCommandService(
         configuration_repository, control_repository, edge_control_service
+    )
+    app.extensions["technician_command_service"] = technician_command_service
+    app.extensions["device_status_service"] = DeviceStatusService(
+        configuration_repository,
+        control_repository,
+        telemetry_repository,
+        synchronization_repository,
+        technician_command_service,
+        app.config["SYNC_ENABLED"],
     )
     synchronization_service = TelemetrySynchronizationService(
         synchronization_repository,
@@ -91,6 +110,7 @@ def create_app() -> OpenAPI:
             app.config["EDGE_DEVICE_UID"],
             app.config["EDGE_DEVICE_API_KEY"],
         )
+        _seed_development_configuration(app, configuration_repository)
 
     @app.get(
         "/api/v1/status",
@@ -108,6 +128,48 @@ def create_app() -> OpenAPI:
             db.close()
 
     return app
+
+
+def _seed_development_configuration(
+    application: OpenAPI, configuration_repository: EdgeConfigurationRepository
+) -> None:
+    """Give a standalone development Edge a configuration until the cloud provides one.
+
+    Without it the Edge cannot evaluate thresholds or authorize technician commands when
+    synchronization is disabled. The seeded configuration (version 0) is rewritten on every
+    start, so a recalibrated door threshold in the dotenv file applies after a restart; a
+    configuration downloaded from the cloud (version 1 or higher) is never overwritten.
+    """
+    device_uid = application.config["EDGE_DEVICE_UID"]
+    existing = configuration_repository.get(device_uid)
+    if existing is not None and existing.config_version != 0:
+        return
+    grants: list[dict[str, str]] = []
+    technician_grant = application.config["EDGE_SEED_TECHNICIAN_GRANT"]
+    if technician_grant:
+        grants.append(
+            {
+                "sha256": hashlib.sha256(technician_grant.encode("utf-8")).hexdigest(),
+                "expires_at": (datetime.now(UTC) + timedelta(days=365))
+                .isoformat()
+                .replace("+00:00", "Z"),
+            }
+        )
+    configuration_repository.save(
+        EdgeConfiguration(
+            device_uid=device_uid,
+            config_version=0,
+            min_celsius=application.config["EDGE_SEED_MIN_CELSIUS"],
+            max_celsius=application.config["EDGE_SEED_MAX_CELSIUS"],
+            sustained_excursion_minutes=application.config["EDGE_SEED_SUSTAINED_MINUTES"],
+            hysteresis_margin_celsius=1.0,
+            missed_sync_windows_for_offline=3,
+            grants_json=json.dumps(grants, separators=(",", ":")),
+            door_open_light_threshold_percent=application.config[
+                "EDGE_SEED_DOOR_LIGHT_THRESHOLD_PERCENT"
+            ],
+        )
+    )
 
 
 app = create_app()

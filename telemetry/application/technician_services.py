@@ -15,6 +15,10 @@ class EdgeGrantDenied(ValueError):
     """Raised when a local technician command has no current authorization grant."""
 
 
+class EdgeGrantForbidden(ValueError):
+    """Raised when a valid technician grant belongs to another equipment."""
+
+
 class CommandConflict(ValueError):
     """Raised when a command UID is reused for a different action."""
 
@@ -96,24 +100,30 @@ class TechnicianCommandService:
             )
             return response, False
 
+    def authorized_devices(self, presented_grant: str) -> list[str]:
+        """Return the devices whose cached configuration holds this current grant."""
+        digest = hashlib.sha256(presented_grant.encode("utf-8")).hexdigest()
+        now = datetime.now(UTC)
+        return [
+            configuration.device_uid
+            for configuration in self._configuration_repository.all()
+            if _grant_is_current(configuration.grants_json, digest, now)
+        ]
+
+    def authorize_device(self, device_uid: str, presented_grant: str) -> None:
+        """Raise EdgeGrantDenied (unknown/expired) or EdgeGrantForbidden (other equipment)."""
+        self._authorize(device_uid, presented_grant)
+
     def _authorize(self, device_uid: str, presented_grant: str) -> None:
         configuration = self._configuration_repository.get(device_uid)
+        digest = hashlib.sha256(presented_grant.encode("utf-8")).hexdigest()
+        now = datetime.now(UTC)
+        if configuration is not None and _grant_is_current(configuration.grants_json, digest, now):
+            return
+        if self.authorized_devices(presented_grant):
+            raise EdgeGrantForbidden("The technician grant belongs to another equipment")
         if configuration is None:
             raise EdgeGrantDenied("No cached configuration is available for this device")
-        digest = hashlib.sha256(presented_grant.encode("utf-8")).hexdigest()
-        try:
-            grants = json.loads(configuration.grants_json)
-        except json.JSONDecodeError as error:
-            raise EdgeGrantDenied("Cached grants are invalid") from error
-        now = datetime.now(UTC)
-        for grant in grants:
-            if not isinstance(grant, dict) or not hmac.compare_digest(
-                str(grant.get("sha256", "")), digest
-            ):
-                continue
-            expires_at = _parse_expiry(grant.get("expires_at"))
-            if expires_at is not None and expires_at > now:
-                return
         raise EdgeGrantDenied("The technician grant is invalid or expired")
 
     @staticmethod
@@ -131,6 +141,25 @@ class TechnicianCommandService:
             or saved_request != request
         ):
             raise CommandConflict("commandUid has already been used for another action")
+
+
+def _grant_is_current(grants_json: str, digest: str, now: datetime) -> bool:
+    """Compare the grant digest in constant time against the cached, unexpired grants."""
+    try:
+        grants = json.loads(grants_json)
+    except json.JSONDecodeError:
+        return False
+    if not isinstance(grants, list):
+        return False
+    for grant in grants:
+        if not isinstance(grant, dict) or not hmac.compare_digest(
+            str(grant.get("sha256", "")), digest
+        ):
+            continue
+        expires_at = _parse_expiry(grant.get("expires_at"))
+        if expires_at is not None and expires_at > now:
+            return True
+    return False
 
 
 def _parse_expiry(value: object) -> datetime | None:
