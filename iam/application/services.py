@@ -22,19 +22,23 @@ class AuthApplicationService:
             raise ValueError("Device is already enrolled")
         return self.device_repository.save(Device.enroll(device_uid, api_key))
 
+    def provision_configured_device(self, device_uid: str, api_key: str) -> Device:
+        """Enroll the ESP32 named by the installation, or adopt its current key.
+
+        The key is the one the cloud issued when the device was paired. When it changes, for
+        example after a rotation in the web application, the stored verifier is replaced so the
+        ESP32 configured with the new key is accepted and the old key stops working.
+        """
+        device = self.device_repository.find_by_device_uid(device_uid)
+        if device is None:
+            return self.device_repository.save(Device.enroll(device_uid, api_key))
+        if device.authenticate(api_key):
+            return device
+        return self.device_repository.save(device.with_credential(api_key))
+
     def revoke_device(self, device_uid: str) -> Device:
         """Revoke a locally enrolled device."""
         device = self.device_repository.find_by_device_uid(device_uid)
         if device is None:
             raise ValueError("Device not found")
         return self.device_repository.save(device.revoke())
-
-    def get_or_create_seeded_device(self, device_uid: str, api_key: str | None) -> Device:
-        """Create the local development enrollment when explicitly configured."""
-        if api_key is None:
-            raise ValueError("Seed device API key is required")
-        repository = self.device_repository
-        if not isinstance(repository, DeviceRepositoryImpl):
-            existing = repository.find_by_device_uid(device_uid)
-            return existing or repository.save(Device.enroll(device_uid, api_key))
-        return repository.get_or_create_seeded_device(device_uid, api_key)

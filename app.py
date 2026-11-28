@@ -105,11 +105,14 @@ def create_app() -> OpenAPI:
     app.register_api(telemetry_api)
     app.register_api(synchronization_api)
 
-    if app.config["SEED_EDGE_DEVICE"]:
-        iam_authentication_service.get_or_create_seeded_device(
+    # The ESP32 of this installation is accepted with the key the cloud issued for it, in every
+    # environment; a rotated key replaces the stored one on the next start.
+    if app.config["EDGE_DEVICE_UID"] and app.config["EDGE_DEVICE_API_KEY"]:
+        iam_authentication_service.provision_configured_device(
             app.config["EDGE_DEVICE_UID"],
             app.config["EDGE_DEVICE_API_KEY"],
         )
+    if app.config["SEED_EDGE_DEVICE"]:
         _seed_development_configuration(app, configuration_repository)
 
     @app.get(

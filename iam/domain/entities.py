@@ -39,6 +39,10 @@ class Device:
         """Authenticate only active devices with matching credentials."""
         return self.revoked_at is None and self.credential.matches(api_key)
 
+    def with_credential(self, api_key: str) -> "Device":
+        """Return an active copy protected by a new key, as issued by the cloud on rotation."""
+        return replace(self, credential=ApiCredential.create(api_key), revoked_at=None)
+
     def revoke(self, at: datetime | None = None) -> "Device":
         """Return a revoked copy of this aggregate."""
         if self.revoked_at is not None:

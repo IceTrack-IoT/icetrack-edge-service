@@ -43,6 +43,29 @@ desfase de calibración (0 °C) usan sus valores por defecto hasta que la nube e
 - **ESP32 físico en la red local**: cambia `HOST=0.0.0.0`, permite el puerto 5000 en el
   firewall y usa `http://<IP LAN de esta PC>:5000` en el firmware.
 
+## Ejecutar en modo producción (local, con Docker)
+
+El modo producción usa gunicorn, que no funciona en Windows, y `app.py` solo arranca el
+servidor de Flask en desarrollo; por eso en una PC Windows se ejecuta con Docker:
+
+1. Empareja el dispositivo en la web y copia su clave `it_dev_...` (se muestra una sola vez).
+2. Crea el archivo de configuración, ignorado por git:
+
+   ```powershell
+   Copy-Item .env.production.example .env.docker
+   ```
+
+3. En `.env.docker` completa `EDGE_DEVICE_API_KEY` con esa clave y revisa
+   `EDGE_DEVICE_UID` (el mismo `DEVICE_ID` del firmware). Ya apunta al backend de
+   producción con `SYNC_ENABLED=true`.
+4. `docker compose up --build -d` y sigue el log con `docker compose logs -f`.
+
+En producción no se siembra nada: el ESP32 se registra con `EDGE_DEVICE_UID` y
+`EDGE_DEVICE_API_KEY` al arrancar, y el umbral, la política de puerta, la calibración y los
+grants llegan de la nube en la primera sincronización. Si la clave se rota en la web,
+reemplázala en `.env.docker` y en el firmware y ejecuta `docker compose up -d`: la clave
+anterior deja de aceptarse.
+
 ## Ejecutar con Docker
 
 Esto permite instalar el Edge Service en otra laptop, mini-PC o Raspberry Pi que

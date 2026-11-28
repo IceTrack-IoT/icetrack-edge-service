@@ -44,13 +44,6 @@ class DeviceRepository:
                 ).execute()
         return device
 
-    def get_or_create_seeded_device(self, device_uid: str, api_key: str) -> Device:
-        """Create the explicit development device only when it does not exist."""
-        existing = self.find_by_device_uid(device_uid)
-        if existing is not None:
-            return existing
-        return self.save(Device.enroll(device_uid, api_key))
-
     @staticmethod
     def _to_entity(row: EdgeDeviceModel) -> Device:
         return Device(
