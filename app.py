@@ -187,6 +187,7 @@ def start_background_services(application: OpenAPI) -> None:
     synchronization_worker = SynchronizationWorker(
         application.extensions["telemetry_synchronization_service"],
         application.config["SYNC_INTERVAL_SECONDS"],
+        application.config["CONFIG_POLL_INTERVAL_SECONDS"],
     )
     synchronization_worker.start()
     application.extensions["telemetry_synchronization_worker"] = synchronization_worker

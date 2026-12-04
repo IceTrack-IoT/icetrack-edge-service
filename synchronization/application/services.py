@@ -75,6 +75,26 @@ class TelemetrySynchronizationService:
             return SynchronizationResult(outcome="idle")
         return self._deliver(batch)
 
+    def refresh_configuration(self) -> SynchronizationResult:
+        """Poll only the cloud configuration, so a new threshold reaches the Edge between deliveries."""
+        if not self._sync_enabled:
+            return SynchronizationResult(
+                outcome="disabled",
+                error="Cloud synchronization is disabled",
+            )
+        if not self._cloud_gateway.is_configured:
+            return SynchronizationResult(
+                outcome="not_configured",
+                error="Cloud synchronization is not configured",
+            )
+        configuration, error = self._refresh_configuration()
+        if error is not None or configuration is None:
+            return SynchronizationResult(
+                outcome="failed",
+                error=error or "No cached cloud configuration is available",
+            )
+        return SynchronizationResult(outcome="configuration_refreshed")
+
     def synchronize_available(self, maximum_batches: int = 5) -> list[SynchronizationResult]:
         """Deliver a bounded number of queued batches during one worker cycle."""
         results: list[SynchronizationResult] = []

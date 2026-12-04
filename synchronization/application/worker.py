@@ -1,7 +1,8 @@
-"""Background worker that periodically drains the local synchronization outbox."""
+"""Background worker that polls the cloud configuration and drains the synchronization outbox."""
 
 import logging
 from threading import Event, Thread
+from time import monotonic
 
 from shared.infrastructure.database import connect_database, db
 from synchronization.application.services import TelemetrySynchronizationService
@@ -11,13 +12,25 @@ logger = logging.getLogger(__name__)
 
 
 class SynchronizationWorker:
-    """Run a bounded synchronization cycle at a fixed interval in one Edge process."""
+    """Run the cloud work of one Edge process on a single thread, with two schedules.
+
+    Every ``interval_seconds`` a bounded synchronization cycle delivers queued telemetry and
+    events (and refreshes the configuration first). In between, the configuration alone is
+    polled every ``config_poll_interval_seconds``, so a threshold the owner changes reaches the
+    Edge sooner without sending telemetry more often.
+    """
 
     def __init__(
-        self, synchronization_service: TelemetrySynchronizationService, interval_seconds: int
+        self,
+        synchronization_service: TelemetrySynchronizationService,
+        interval_seconds: int,
+        config_poll_interval_seconds: int | None = None,
     ):
         self._synchronization_service = synchronization_service
         self._interval_seconds = interval_seconds
+        self._config_poll_interval_seconds = min(
+            config_poll_interval_seconds or interval_seconds, interval_seconds
+        )
         self._stop_event = Event()
         self._thread: Thread | None = None
 
@@ -37,20 +50,36 @@ class SynchronizationWorker:
         self._stop_event.set()
 
     def _run(self) -> None:
+        next_synchronization = monotonic()
         while not self._stop_event.is_set():
+            synchronize = monotonic() >= next_synchronization
             try:
                 connect_database()
-                results = self._synchronization_service.synchronize_available()
-                for result in results:
-                    if result.outcome == "failed":
-                        logger.warning(
-                            "Telemetry batch %s remains queued: %s",
-                            result.batch_uid,
-                            result.error,
-                        )
+                if synchronize:
+                    self._synchronize()
+                else:
+                    self._poll_configuration()
             except Exception:
                 logger.exception("Unexpected synchronization worker failure")
             finally:
                 if not db.is_closed():
                     db.close()
-            self._stop_event.wait(self._interval_seconds)
+            if synchronize:
+                next_synchronization = monotonic() + self._interval_seconds
+            self._stop_event.wait(
+                max(0.0, min(self._config_poll_interval_seconds, next_synchronization - monotonic()))
+            )
+
+    def _synchronize(self) -> None:
+        for result in self._synchronization_service.synchronize_available():
+            if result.outcome == "failed":
+                logger.warning(
+                    "Telemetry batch %s remains queued: %s",
+                    result.batch_uid,
+                    result.error,
+                )
+
+    def _poll_configuration(self) -> None:
+        result = self._synchronization_service.refresh_configuration()
+        if result.outcome == "failed":
+            logger.warning("Cloud configuration not refreshed: %s", result.error)

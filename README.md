@@ -66,6 +66,13 @@ grants llegan de la nube en la primera sincronización. Si la clave se rota en l
 reemplázala en `.env.docker` y en el firmware y ejecuta `docker compose up -d`: la clave
 anterior deja de aceptarse.
 
+La telemetría y los eventos se envían cada `SYNC_INTERVAL_SECONDS` (60 s). Entre esos envíos,
+la configuración (umbral, política, calibración y grants) se consulta sola cada
+`CONFIG_POLL_INTERVAL_SECONDS` (opcional, 15 s por defecto, nunca más que
+`SYNC_INTERVAL_SECONDS`). La consulta envía `If-None-Match` con la versión en caché, así que
+mientras no cambie nada la nube responde `304` sin cuerpo. Un umbral cambiado en la web llega
+al Edge en unos 15 s más la duración de la consulta.
+
 ## Ejecutar con Docker
 
 Esto permite instalar el Edge Service en otra laptop, mini-PC o Raspberry Pi que
