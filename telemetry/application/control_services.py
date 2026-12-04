@@ -113,7 +113,18 @@ class EdgeControlService:
             )
             # Invalid probe readings carry stale values and never drive the thresholds
             if sample.sensor_valid:
-                state = self._evaluate_thresholds(state, calibrated_temperature, now, configuration)
+                band_changed = state.evaluated_min_celsius is not None and (
+                    state.evaluated_min_celsius != configuration.min_celsius
+                    or state.evaluated_max_celsius != configuration.max_celsius
+                )
+                state = self._evaluate_thresholds(
+                    state, calibrated_temperature, now, configuration, band_changed
+                )
+                state = replace(
+                    state,
+                    evaluated_min_celsius=configuration.min_celsius,
+                    evaluated_max_celsius=configuration.max_celsius,
+                )
 
         if self._telemetry_repository is not None and sample.id is not None:
             self._telemetry_repository.annotate_evaluation(
@@ -375,8 +386,16 @@ class EdgeControlService:
         temperature: float,
         now: datetime,
         configuration: EdgeConfiguration,
+        band_changed: bool = False,
     ) -> EdgeRuntimeState:
-        """Open or close the local excursion with the calibrated temperature."""
+        """Open or close the local excursion with the calibrated temperature.
+
+        When the owner changes the band while an excursion is open and the temperature is
+        already inside the new band, the excursion closes with this reading: it was opened
+        against a band that no longer applies, so waiting for a sustained recovery inside the
+        hysteresis margin would keep the alarm sounding for a condition that does not exist.
+        A new excursion still needs the usual sustained time outside the new band.
+        """
         if state.maintenance_active:
             distance = _distance_from_range(
                 temperature, configuration.min_celsius, configuration.max_celsius
@@ -396,6 +415,8 @@ class EdgeControlService:
             else:
                 state = replace(state, outside_started_at=None)
             return state
+        if band_changed and not outside:
+            return self._normalize_excursion(state, now, state.peak_temperature or temperature)
         return self._update_open_excursion(state, temperature, now, configuration, sustained_for)
 
     def _update_open_excursion(self, state, temperature, now, configuration, sustained_for):
@@ -409,23 +430,26 @@ class EdgeControlService:
         if normalized:
             recovery_started = state.recovery_started_at or now
             if now - recovery_started >= sustained_for:
-                self._control_repository.enqueue_event(
-                    state.device_uid,
-                    "THERMAL_EXCURSION_NORMALIZED",
-                    now,
-                    peak_temperature_celsius=peak,
-                )
-                return replace(
-                    state,
-                    excursion_active=False,
-                    excursion_started_at=None,
-                    peak_temperature=None,
-                    outside_started_at=None,
-                    recovery_started_at=None,
-                    buzzer_muted=False,
-                )
+                return self._normalize_excursion(state, now, peak)
             return replace(state, peak_temperature=peak, recovery_started_at=recovery_started)
         return replace(state, peak_temperature=peak, recovery_started_at=None)
+
+    def _normalize_excursion(self, state, now, peak) -> EdgeRuntimeState:
+        self._control_repository.enqueue_event(
+            state.device_uid,
+            "THERMAL_EXCURSION_NORMALIZED",
+            now,
+            peak_temperature_celsius=peak,
+        )
+        return replace(
+            state,
+            excursion_active=False,
+            excursion_started_at=None,
+            peak_temperature=None,
+            outside_started_at=None,
+            recovery_started_at=None,
+            buzzer_muted=False,
+        )
 
     def _open_excursion(self, state, temperature, now) -> EdgeRuntimeState:
         if not state.excursion_active:

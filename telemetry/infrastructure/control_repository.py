@@ -53,6 +53,10 @@ class EdgeRuntimeState:
     door_opened_at: datetime | None = None
     door_presence_detected: bool | None = None
     door_alert_raised: bool = False
+    # Band the last valid reading was evaluated against, to tell a threshold change apart
+    # from any other configuration change (grants, calibration, alert policy).
+    evaluated_min_celsius: float | None = None
+    evaluated_max_celsius: float | None = None
 
 
 _STATE_FIELDS = tuple(field.name for field in fields(EdgeRuntimeState) if field.name != "device_uid")
@@ -129,6 +133,8 @@ class EdgeControlRepository:
             "door_opened_at": "DATETIME NULL",
             "door_presence_detected": "BOOLEAN NULL",
             "door_alert_raised": "BOOLEAN NOT NULL DEFAULT 0",
+            "evaluated_min_celsius": "REAL NULL",
+            "evaluated_max_celsius": "REAL NULL",
         }
         with database.atomic():
             for table, additions in (

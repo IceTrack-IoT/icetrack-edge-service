@@ -209,6 +209,52 @@ class DeviceStoriesTest(unittest.TestCase):
         self.post_reading(20, light=None)
         self.assertEqual([], self.events("DOOR_CLOSED"))
 
+    def open_excursion_at(self, temperature: float) -> int:
+        """Keep a reading outside 2-8 C long enough to open the excursion; return the next second."""
+        for second in range(0, 121, 10):
+            body = self.post_reading(second, temperature=temperature)
+        self.assertTrue(body["alarmActive"])
+        return 130
+
+    def test_new_band_containing_the_temperature_closes_the_open_excursion_at_once(self):
+        from dataclasses import replace
+
+        second = self.open_excursion_at(27.0)
+        self.configurations.save(replace(self.configuration, config_version=8, max_celsius=30.0))
+
+        body = self.post_reading(second, temperature=27.0)
+
+        self.assertFalse(body["alarmActive"], "27 C is inside the new 2-30 C band")
+        normalized = self.events("THERMAL_EXCURSION_NORMALIZED")
+        self.assertEqual(1, len(normalized))
+        self.assertEqual(27.0, normalized[0].peak_temperature_celsius)
+        for later in range(second + 10, second + 131, 10):
+            body = self.post_reading(later, temperature=27.0)
+        self.assertFalse(body["alarmActive"])
+        self.assertEqual(1, len(self.events("THERMAL_EXCURSION_DETECTED")))
+
+    def test_new_band_still_excluding_the_temperature_keeps_the_excursion(self):
+        from dataclasses import replace
+
+        second = self.open_excursion_at(27.0)
+        self.configurations.save(replace(self.configuration, config_version=8, max_celsius=20.0))
+
+        body = self.post_reading(second, temperature=27.0)
+
+        self.assertTrue(body["alarmActive"])
+        self.assertEqual([], self.events("THERMAL_EXCURSION_NORMALIZED"))
+
+    def test_other_configuration_changes_keep_the_sustained_recovery(self):
+        from dataclasses import replace
+
+        second = self.open_excursion_at(11.0)
+        self.configurations.save(replace(self.configuration, config_version=8, grants_json=_grants_json(OTHER_GRANT)))
+
+        body = self.post_reading(second, temperature=5.0)
+
+        self.assertTrue(body["alarmActive"], "the band did not change, so recovery must be sustained")
+        self.assertEqual([], self.events("THERMAL_EXCURSION_NORMALIZED"))
+
     def test_calibration_offset_drives_thresholds_and_keeps_raw_value(self):
         from dataclasses import replace
 

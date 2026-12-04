@@ -153,7 +153,7 @@ encolan en la Outbox para la nube:
 
 | Evaluación | Regla | Eventos |
 | --- | --- | --- |
-| Excursión térmica | Temperatura calibrada fuera de rango durante `sustained_excursion_minutes`; cierre dentro del margen de histéresis el mismo tiempo. Las lecturas con `sensorValid=false` no se evalúan. | `THERMAL_EXCURSION_DETECTED`, `THERMAL_EXCURSION_NORMALIZED` |
+| Excursión térmica | Temperatura calibrada fuera de rango durante `sustained_excursion_minutes`; cierre dentro del margen de histéresis el mismo tiempo. Si el propietario cambia el rango y la temperatura ya queda dentro del nuevo, la excursión abierta se cierra con la siguiente lectura. Las lecturas con `sensorValid=false` no se evalúan. | `THERMAL_EXCURSION_DETECTED`, `THERMAL_EXCURSION_NORMALIZED` |
 | Mantenimiento | Ventana única por equipo (BUTTON 30 min, APP 2 h, máximo 3 del botón en 24 h). Una ventana del botón se cancela si la temperatura se aleja 5 °C o más del rango. Las lecturas recibidas durante la ventana quedan marcadas. | `MAINTENANCE_WINDOW_STARTED`, `MAINTENANCE_WINDOW_ENDED`, `MAINTENANCE_BUTTON_LIMIT_REACHED` |
 | Falla del sensor | 3 lecturas inválidas seguidas (`INVALID_READINGS`) o el mismo valor durante 180 lecturas mientras cambian la luz o la presencia (`FROZEN_VALUE`); se resuelve con 3 lecturas válidas. | `SENSOR_FAULT_DETECTED`, `SENSOR_FAULT_CLEARED` |
 | Puerta | Luz sobre el umbral durante el debounce: apertura. Se informa si hubo presencia (`null` si el PIR no estuvo disponible) y si ocurrió durante mantenimiento. | `DOOR_OPENED`, `DOOR_OPEN_LIMIT_EXCEEDED`, `DOOR_CLOSED` |
