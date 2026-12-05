@@ -85,6 +85,9 @@ class EdgeRuntimeStateModel(Model):
     door_alert_raised = BooleanField(default=False)
     evaluated_min_celsius = DoubleField(null=True)
     evaluated_max_celsius = DoubleField(null=True)
+    last_reading_at = DateTimeField(null=True)
+    link_lost = BooleanField(default=False)
+    maintenance_baseline_distance = DoubleField(null=True)
     updated_at = DateTimeField()
 
     class Meta:

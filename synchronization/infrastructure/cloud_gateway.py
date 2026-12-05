@@ -31,6 +31,15 @@ class CloudConfiguration:
 
 
 @dataclass(frozen=True)
+class RemoteCommand:
+    """A command the apps gave to this board through the cloud."""
+
+    command_uid: str
+    command_type: str
+    active: bool | None = None
+
+
+@dataclass(frozen=True)
 class ConfigurationPollResult:
     """Either an unchanged ETag response or a replacement configuration."""
 
@@ -96,6 +105,27 @@ class IceTrackCloudGateway:
         except (KeyError, TypeError, ValueError) as error:
             raise CloudRequestError("Cloud configuration response is incomplete") from error
 
+    def fetch_remote_commands(self) -> list[RemoteCommand]:
+        """Collect the commands the apps gave to this board that the Edge has not answered."""
+        _, response = self._request_json("GET", "/api/v1/devices/me/commands")
+        if not isinstance(response, list):
+            raise CloudRequestError("Cloud commands response must be a JSON array")
+        try:
+            return [
+                RemoteCommand(
+                    command_uid=str(item["command_uid"]),
+                    command_type=str(item["type"]),
+                    active=item.get("active"),
+                )
+                for item in response
+            ]
+        except (KeyError, TypeError) as error:
+            raise CloudRequestError("Cloud commands response is incomplete") from error
+
+    def submit_remote_command_result(self, command_uid: str, result: dict[str, object]) -> None:
+        """Answer one command with whether it was applied and what the board shows now."""
+        self._request("POST", f"/api/v1/devices/me/commands/{command_uid}/result", payload=result)
+
     def submit_batch(self, batch: TelemetrySyncBatch) -> None:
         """Deliver one persisted batch; cloud identity comes from the API key."""
         payload: dict[str, object] = {
@@ -150,6 +180,18 @@ class IceTrackCloudGateway:
         payload: dict[str, object] | None = None,
         headers: dict[str, str] | None = None,
     ) -> tuple[int, dict[str, object]]:
+        status, parsed = self._request_json(method, path, payload, headers)
+        if not isinstance(parsed, dict):
+            raise CloudRequestError("Cloud response must be a JSON object")
+        return status, parsed
+
+    def _request_json(
+        self,
+        method: str,
+        path: str,
+        payload: dict[str, object] | None = None,
+        headers: dict[str, str] | None = None,
+    ) -> tuple[int, object]:
         if not self.is_configured:
             raise CloudRequestError("Cloud synchronization is not configured")
         request_headers = {
@@ -183,6 +225,4 @@ class IceTrackCloudGateway:
             parsed = json.loads(response_body) if response_body else {}
         except json.JSONDecodeError as error:
             raise CloudRequestError("Cloud response is not valid JSON") from error
-        if not isinstance(parsed, dict):
-            raise CloudRequestError("Cloud response must be a JSON object")
         return status, parsed

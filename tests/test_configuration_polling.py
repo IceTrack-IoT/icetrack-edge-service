@@ -146,9 +146,9 @@ class ConfigurationSettingTest(unittest.TestCase):
 
         return load_config(Path(self._directory.name))
 
-    def test_poll_interval_defaults_to_15_seconds(self):
+    def test_poll_interval_defaults_to_5_seconds(self):
         os.environ.pop("CONFIG_POLL_INTERVAL_SECONDS", None)
-        self.assertEqual(15, self.load()["CONFIG_POLL_INTERVAL_SECONDS"])
+        self.assertEqual(5, self.load()["CONFIG_POLL_INTERVAL_SECONDS"])
 
     def test_poll_interval_must_be_positive(self):
         os.environ["CONFIG_POLL_INTERVAL_SECONDS"] = "0"

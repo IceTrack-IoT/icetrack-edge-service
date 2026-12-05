@@ -86,10 +86,10 @@ def load_config(project_root: Path) -> AppConfig:
     sync_interval_seconds = _positive_int(
         "SYNC_INTERVAL_SECONDS", _required(values, "SYNC_INTERVAL_SECONDS")
     )
-    # Thresholds and grants are polled more often than telemetry is delivered: an unchanged
-    # configuration costs a 304 without a body.
+    # Thresholds, grants and the commands the apps give are polled more often than telemetry is
+    # delivered: an unchanged configuration costs a 304 without a body.
     config_poll_interval_seconds = _positive_int(
-        "CONFIG_POLL_INTERVAL_SECONDS", values.get("CONFIG_POLL_INTERVAL_SECONDS", "15")
+        "CONFIG_POLL_INTERVAL_SECONDS", values.get("CONFIG_POLL_INTERVAL_SECONDS", "5")
     )
     sync_batch_size = _positive_int("SYNC_BATCH_SIZE", _required(values, "SYNC_BATCH_SIZE"))
     sync_timeout_seconds = _positive_int(

@@ -17,6 +17,7 @@ from telemetry.infrastructure.repositories import TelemetryRepository
 
 INVALID_READINGS = "INVALID_READINGS"
 FROZEN_VALUE = "FROZEN_VALUE"
+READING_INTERVAL = timedelta(seconds=10)
 
 
 @dataclass(frozen=True)
@@ -45,6 +46,31 @@ class DeviceDirectives:
 
 
 @dataclass(frozen=True)
+class RemoteCommandResult:
+    """Outcome of one command the apps gave through the cloud, reported back to it."""
+
+    applied: bool
+    directives: DeviceDirectives
+    detail: str | None = None
+
+    def as_response(self) -> dict[str, object]:
+        return {
+            "applied": self.applied,
+            "detail": self.detail,
+            "resulting_state": {
+                "alarm_active": self.directives.alarm_active,
+                "buzzer_muted": self.directives.buzzer_muted,
+                "maintenance_active": self.directives.maintenance_active,
+                "maintenance_expires_at": (
+                    _iso(self.directives.maintenance_expires_at)
+                    if self.directives.maintenance_expires_at
+                    else None
+                ),
+            },
+        }
+
+
+@dataclass(frozen=True)
 class ButtonResult:
     """Feedback understood by the firmware after a physical long press."""
 
@@ -68,6 +94,9 @@ class EdgeControlService:
       queued for the cloud.
     - Thermal excursion: calibrated temperature against the configured range, with the
       sustained time, the hysteresis margin, maintenance windows and their safety limit.
+
+    Between readings, ``detect_link_lost`` reports a board that stopped delivering readings, and
+    ``apply_remote_command`` applies the commands the apps give through the cloud.
     """
 
     BUTTON_WINDOW = timedelta(minutes=30)
@@ -93,6 +122,8 @@ class EdgeControlService:
         now = sample.recorded_at.value
         device_uid = sample.submitting_device.device_uid
         state = self._expire_maintenance_if_needed(self._control_repository.get_state(device_uid), now)
+        # The reading itself tells the cloud the board is back, so a restored link needs no event
+        state = replace(state, last_reading_at=now, link_lost=False)
         configuration = self._configuration_repository.get(device_uid)
 
         if configuration is not None and state.config_version != configuration.config_version:
@@ -156,6 +187,7 @@ class EdgeControlService:
             maintenance_active=True,
             maintenance_origin="BUTTON",
             maintenance_expires_at=occurred_at + self.BUTTON_WINDOW,
+            maintenance_baseline_distance=self._current_distance(state),
         )
         self._control_repository.register_button_activation(device_uid, occurred_at)
         self._control_repository.enqueue_event(
@@ -214,6 +246,80 @@ class EdgeControlService:
             state = self._close_maintenance(state, occurred_at, "MANUAL_APP")
         self._control_repository.save_state(state)
         return self._directives_for(state)
+
+    def apply_remote_command(
+        self,
+        device_uid: str,
+        command_uid: str,
+        command_type: str,
+        active: bool | None,
+        now: datetime | None = None,
+    ) -> tuple[RemoteCommandResult, bool]:
+        """Apply one command the apps gave through the cloud, only once by its uid.
+
+        The cloud hands a command out again until it is answered, so a retry after a lost answer
+        replays the stored outcome instead of applying the command twice. Returns the outcome and
+        whether it was a replay.
+        """
+        request = {"type": command_type, "active": active}
+        receipt = self._control_repository.get_action_receipt(command_uid)
+        if receipt is not None:
+            if receipt.device_uid != device_uid or receipt.action_type != "REMOTE_COMMAND":
+                raise ValueError("commandUid has already been used for another action")
+            return _remote_result_from_response(receipt.response), True
+        with self._control_repository.database.atomic():
+            result = self._apply_remote_command(device_uid, command_type, active, now)
+            self._control_repository.save_action_receipt(
+                command_uid, device_uid, "REMOTE_COMMAND", request, result.as_response()
+            )
+        return result, False
+
+    def _apply_remote_command(
+        self, device_uid: str, command_type: str, active: bool | None, now: datetime | None
+    ) -> RemoteCommandResult:
+        if command_type == "MAINTENANCE":
+            if active is None:
+                return self._rejected(device_uid, "MAINTENANCE needs active")
+            return RemoteCommandResult(True, self.set_app_maintenance(device_uid, active, now))
+        if command_type == "BUZZER_MUTE":
+            if active is None:
+                return self._rejected(device_uid, "BUZZER_MUTE needs active")
+            state = self._control_repository.get_state(device_uid)
+            if active and not state.excursion_active:
+                return self._rejected(
+                    device_uid, "No excursion is open, so there is no buzzer to silence"
+                )
+            return RemoteCommandResult(True, self.set_buzzer_muted(device_uid, active))
+        if command_type == "SIGNAL_TEST":
+            return RemoteCommandResult(True, self.request_signal_test(device_uid))
+        return self._rejected(device_uid, f"Unknown command type {command_type}")
+
+    def _rejected(self, device_uid: str, detail: str) -> RemoteCommandResult:
+        return RemoteCommandResult(
+            False, self._directives_for(self._control_repository.get_state(device_uid)), detail
+        )
+
+    def detect_link_lost(
+        self, device_uid: str, now: datetime | None = None
+    ) -> bool:
+        """Report once that the board stopped delivering readings.
+
+        The board reads every 10 s; after ``missed_sync_windows_for_offline`` readings in a row
+        did not arrive, a ``DEVICE_LINK_LOST`` event dated at the last reading is queued for the
+        cloud, which marks the unit offline at once. The next reading clears the flag.
+        """
+        checked_at = now or datetime.now(UTC)
+        state = self._control_repository.get_state(device_uid)
+        if state.link_lost or state.last_reading_at is None:
+            return False
+        configuration = self._configuration_repository.get(device_uid)
+        missed = configuration.missed_sync_windows_for_offline if configuration is not None else 3
+        last_reading_at = _aware(state.last_reading_at)
+        if checked_at - last_reading_at < READING_INTERVAL * max(missed, 1):
+            return False
+        self._control_repository.enqueue_event(device_uid, "DEVICE_LINK_LOST", last_reading_at)
+        self._control_repository.save_state(replace(state, link_lost=True))
+        return True
 
     def set_buzzer_muted(self, device_uid: str, muted: bool) -> DeviceDirectives:
         """Persist a technician mute instruction for the next ESP32 reading response."""
@@ -400,7 +506,11 @@ class EdgeControlService:
             distance = _distance_from_range(
                 temperature, configuration.min_celsius, configuration.max_celsius
             )
-            if state.maintenance_origin == "BUTTON" and distance >= self.SAFETY_LIMIT_CELSIUS:
+            baseline = state.maintenance_baseline_distance or 0.0
+            if (
+                state.maintenance_origin == "BUTTON"
+                and distance - baseline >= self.SAFETY_LIMIT_CELSIUS
+            ):
                 state = self._close_maintenance(state, now, "SAFETY_LIMIT")
                 return self._open_excursion(state, temperature, now)
             return state
@@ -408,6 +518,10 @@ class EdgeControlService:
         outside = temperature < configuration.min_celsius or temperature > configuration.max_celsius
         sustained_for = timedelta(minutes=configuration.sustained_excursion_minutes)
         if not state.excursion_active:
+            if outside and band_changed:
+                # The owner moved the band under a temperature that was already steady here; the
+                # sustained time guards against spikes, not against a band that changed.
+                return self._open_excursion(state, temperature, now)
             if outside:
                 state = replace(state, outside_started_at=state.outside_started_at or now)
                 if now - state.outside_started_at >= sustained_for:
@@ -486,7 +600,16 @@ class EdgeControlService:
             maintenance_active=False,
             maintenance_origin=None,
             maintenance_expires_at=None,
+            maintenance_baseline_distance=None,
         )
+
+    def _current_distance(self, state: EdgeRuntimeState) -> float | None:
+        """Distance of the last valid temperature from the band, when both are known."""
+        configuration = self._configuration_repository.get(state.device_uid)
+        if configuration is None or state.last_valid_temperature is None:
+            return None
+        calibrated = state.last_valid_temperature + configuration.calibration_offset_celsius
+        return _distance_from_range(calibrated, configuration.min_celsius, configuration.max_celsius)
 
     @staticmethod
     def _directives_for(state: EdgeRuntimeState) -> DeviceDirectives:
@@ -513,6 +636,29 @@ def _merge_presence(previous: bool | None, current: bool | None) -> bool | None:
     if previous is None or current is None:
         return None
     return False
+
+
+def _remote_result_from_response(response: dict[str, object]) -> RemoteCommandResult:
+    state = response["resulting_state"]
+    expires_at = state.get("maintenance_expires_at")
+    return RemoteCommandResult(
+        applied=bool(response["applied"]),
+        detail=response.get("detail"),
+        directives=DeviceDirectives(
+            alarm_active=bool(state["alarm_active"]),
+            buzzer_muted=bool(state["buzzer_muted"]),
+            signal_test=False,
+            maintenance_active=bool(state["maintenance_active"]),
+            maintenance_expires_at=(
+                datetime.fromisoformat(expires_at.replace("Z", "+00:00")) if expires_at else None
+            ),
+        ),
+    )
+
+
+def _aware(value: datetime) -> datetime:
+    """SQLite returns naive datetimes; the Edge stores UTC."""
+    return value if value.tzinfo is not None else value.replace(tzinfo=UTC)
 
 
 def _distance_from_range(value: float, minimum: float, maximum: float) -> float:

@@ -7,6 +7,7 @@ from synchronization.infrastructure.cloud_gateway import (
     CloudRequestError,
     IceTrackCloudGateway,
 )
+from telemetry.application.control_services import EdgeControlService
 from synchronization.infrastructure.repositories import (
     SynchronizationRepository,
     EdgeConfiguration,
@@ -170,3 +171,72 @@ class TelemetrySynchronizationService:
                 calibration_offset_celsius=cloud_configuration.calibration_offset_celsius,
             )
         ), None
+
+class EdgeSupervisionService:
+    """Work the Edge does for its board between telemetry deliveries.
+
+    - Applies the commands the apps give through the cloud (maintenance, buzzer, signal test),
+      so the technician and the owner need no access to the site network. Each command is
+      applied once by its uid and answered; the board receives it with the response to its
+      next reading.
+    - Reports a board that stopped delivering readings, so the cloud marks the unit offline in
+      about 30 s instead of waiting for its own silence window.
+    """
+
+    def __init__(
+        self,
+        cloud_gateway: IceTrackCloudGateway,
+        control_service: EdgeControlService,
+        sync_enabled: bool,
+        device_uid: str,
+    ):
+        self._cloud_gateway = cloud_gateway
+        self._control_service = control_service
+        self._sync_enabled = sync_enabled
+        self._device_uid = device_uid
+
+    def process_remote_commands(self) -> list[SynchronizationResult]:
+        """Collect, apply and answer the open commands of the board."""
+        if not self._sync_enabled or not self._cloud_gateway.is_configured:
+            return []
+        try:
+            commands = self._cloud_gateway.fetch_remote_commands()
+        except CloudRequestError as error:
+            return [SynchronizationResult(outcome="failed", error=str(error))]
+        results: list[SynchronizationResult] = []
+        for command in commands:
+            try:
+                result, _ = self._control_service.apply_remote_command(
+                    self._device_uid, command.command_uid, command.command_type, command.active
+                )
+            except ValueError as error:
+                results.append(
+                    SynchronizationResult(
+                        outcome="failed", batch_uid=command.command_uid, error=str(error)
+                    )
+                )
+                continue
+            try:
+                # A lost answer is harmless: the cloud hands the command out again and the
+                # stored outcome is replayed.
+                self._cloud_gateway.submit_remote_command_result(
+                    command.command_uid, result.as_response()
+                )
+            except CloudRequestError as error:
+                results.append(
+                    SynchronizationResult(
+                        outcome="failed", batch_uid=command.command_uid, error=str(error)
+                    )
+                )
+                continue
+            results.append(
+                SynchronizationResult(
+                    outcome="applied" if result.applied else "rejected",
+                    batch_uid=command.command_uid,
+                )
+            )
+        return results
+
+    def report_silent_board(self) -> bool:
+        """Queue DEVICE_LINK_LOST once when the board stopped delivering readings."""
+        return self._control_service.detect_link_lost(self._device_uid)

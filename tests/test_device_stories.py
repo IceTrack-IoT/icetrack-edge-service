@@ -367,5 +367,84 @@ class DeviceStoriesTest(unittest.TestCase):
         self.assertFalse(body["buzzerMuted"])
 
 
+    def test_new_band_excluding_a_steady_temperature_opens_the_excursion_at_once(self):
+        from dataclasses import replace
+
+        for second in range(0, 31, 10):
+            body = self.post_reading(second, temperature=6.0)
+        self.assertFalse(body["alarmActive"])
+        self.configurations.save(replace(self.configuration, config_version=8, max_celsius=5.0))
+
+        body = self.post_reading(40, temperature=6.0)
+
+        self.assertTrue(body["alarmActive"], "6 C is outside the new 2-5 C band, no sustained wait")
+        self.assertEqual(1, len(self.events("THERMAL_EXCURSION_DETECTED")))
+
+    def test_button_window_opened_during_an_excursion_measures_the_safety_limit_from_there(self):
+        self.start = datetime.now(UTC).replace(microsecond=0) - timedelta(minutes=5)
+        self.open_excursion_at(14.0)
+        response = self.client.post(
+            "/edge/api/v1/button-events",
+            headers={"X-Device-Key": DEVICE_KEY},
+            json={
+                "deviceId": DEVICE_UID,
+                "pressType": "LONG",
+                "eventUid": "button-excursion",
+                "timestamp": 1,
+                "capturedAt": 0,
+                "uptimeMs": 1000,
+            },
+        )
+        self.assertEqual("ACTIVATED", response.get_json()["feedback"])
+
+        body = self.post_reading(140, temperature=14.0)
+        self.assertTrue(body["maintenanceMode"]["active"], "14 C is where the window started")
+        body = self.post_reading(150, temperature=19.0)
+        self.assertFalse(body["maintenanceMode"]["active"], "5 C further than at the press")
+
+    def test_remote_maintenance_command_applies_once_and_replays(self):
+        from telemetry.application.control_services import EdgeControlService
+
+        service = self.app.extensions["edge_control_service"]
+        self.assertIsInstance(service, EdgeControlService)
+        first, first_replayed = service.apply_remote_command(DEVICE_UID, "cmd-1", "MAINTENANCE", True)
+        again, replayed = service.apply_remote_command(DEVICE_UID, "cmd-1", "MAINTENANCE", True)
+
+        self.assertTrue(first.applied)
+        self.assertFalse(first_replayed)
+        self.assertTrue(replayed)
+        self.assertEqual(first.as_response(), again.as_response())
+        self.assertEqual(1, len(self.events("MAINTENANCE_WINDOW_STARTED")))
+        body = self.post_reading(0)
+        self.assertEqual("APP", body["maintenanceMode"]["origin"])
+
+    def test_remote_mute_needs_an_open_excursion(self):
+        service = self.app.extensions["edge_control_service"]
+        rejected, _ = service.apply_remote_command(DEVICE_UID, "mute-early", "BUZZER_MUTE", True)
+        self.assertFalse(rejected.applied)
+        self.assertIn("No excursion", rejected.detail)
+
+        second = self.open_excursion_at(11.0)
+        muted, _ = service.apply_remote_command(DEVICE_UID, "mute-late", "BUZZER_MUTE", True)
+        self.assertTrue(muted.applied)
+        body = self.post_reading(second, temperature=11.0)
+        self.assertTrue(body["alarmActive"], "the board keeps showing the excursion")
+        self.assertTrue(body["buzzerMuted"])
+
+    def test_silent_board_is_reported_once_and_cleared_by_its_next_reading(self):
+        service = self.app.extensions["edge_control_service"]
+        self.post_reading(0)
+        last_reading = self.start
+
+        self.assertFalse(service.detect_link_lost(DEVICE_UID, last_reading + timedelta(seconds=29)))
+        self.assertTrue(service.detect_link_lost(DEVICE_UID, last_reading + timedelta(seconds=30)))
+        self.assertFalse(service.detect_link_lost(DEVICE_UID, last_reading + timedelta(seconds=60)))
+        lost = self.events("DEVICE_LINK_LOST")
+        self.assertEqual(1, len(lost))
+        self.assertEqual(last_reading, lost[0].occurred_at.replace(tzinfo=UTC))
+
+        self.post_reading(70)
+        self.assertFalse(self.controls.get_state(DEVICE_UID).link_lost)
+
 if __name__ == "__main__":
     unittest.main()

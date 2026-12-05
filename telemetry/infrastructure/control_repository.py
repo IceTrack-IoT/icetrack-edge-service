@@ -57,6 +57,11 @@ class EdgeRuntimeState:
     # from any other configuration change (grants, calibration, alert policy).
     evaluated_min_celsius: float | None = None
     evaluated_max_celsius: float | None = None
+    # When the board last delivered a reading, and whether its silence was already reported.
+    last_reading_at: datetime | None = None
+    link_lost: bool = False
+    # Distance from the band when a BUTTON window opened; the safety limit is measured from it.
+    maintenance_baseline_distance: float | None = None
 
 
 _STATE_FIELDS = tuple(field.name for field in fields(EdgeRuntimeState) if field.name != "device_uid")
@@ -135,6 +140,9 @@ class EdgeControlRepository:
             "door_alert_raised": "BOOLEAN NOT NULL DEFAULT 0",
             "evaluated_min_celsius": "REAL NULL",
             "evaluated_max_celsius": "REAL NULL",
+            "last_reading_at": "DATETIME NULL",
+            "link_lost": "BOOLEAN NOT NULL DEFAULT 0",
+            "maintenance_baseline_distance": "REAL NULL",
         }
         with database.atomic():
             for table, additions in (

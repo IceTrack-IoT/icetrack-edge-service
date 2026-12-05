@@ -19,7 +19,10 @@ from shared.interfaces.openapi import (
     StatusResponse,
 )
 from shared.infrastructure.database import configure_database, db, init_db
-from synchronization.application.services import TelemetrySynchronizationService
+from synchronization.application.services import (
+    EdgeSupervisionService,
+    TelemetrySynchronizationService,
+)
 from synchronization.application.worker import SynchronizationWorker
 from synchronization.infrastructure.cloud_gateway import IceTrackCloudGateway
 from synchronization.infrastructure.repositories import SynchronizationRepository
@@ -87,20 +90,27 @@ def create_app() -> OpenAPI:
         technician_command_service,
         app.config["SYNC_ENABLED"],
     )
+    cloud_gateway = IceTrackCloudGateway(
+        app.config["CLOUD_API_BASE_URL"],
+        app.config["EDGE_DEVICE_API_KEY"],
+        app.config["SYNC_TIMEOUT_SECONDS"],
+    )
     synchronization_service = TelemetrySynchronizationService(
         synchronization_repository,
         configuration_repository,
         control_repository,
-        IceTrackCloudGateway(
-            app.config["CLOUD_API_BASE_URL"],
-            app.config["EDGE_DEVICE_API_KEY"],
-            app.config["SYNC_TIMEOUT_SECONDS"],
-        ),
+        cloud_gateway,
         app.config["SYNC_BATCH_SIZE"],
         app.config["SYNC_ENABLED"],
         app.config["EDGE_DEVICE_UID"],
     )
     app.extensions["telemetry_synchronization_service"] = synchronization_service
+    app.extensions["edge_supervision_service"] = EdgeSupervisionService(
+        cloud_gateway,
+        edge_control_service,
+        app.config["SYNC_ENABLED"],
+        app.config["EDGE_DEVICE_UID"],
+    )
     app.register_api(iam_api)
     app.register_api(telemetry_api)
     app.register_api(synchronization_api)
@@ -188,6 +198,7 @@ def start_background_services(application: OpenAPI) -> None:
         application.extensions["telemetry_synchronization_service"],
         application.config["SYNC_INTERVAL_SECONDS"],
         application.config["CONFIG_POLL_INTERVAL_SECONDS"],
+        application.extensions["edge_supervision_service"],
     )
     synchronization_worker.start()
     application.extensions["telemetry_synchronization_worker"] = synchronization_worker
