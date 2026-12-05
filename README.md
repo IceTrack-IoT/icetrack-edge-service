@@ -66,12 +66,25 @@ grants llegan de la nube en la primera sincronización. Si la clave se rota en l
 reemplázala en `.env.docker` y en el firmware y ejecuta `docker compose up -d`: la clave
 anterior deja de aceptarse.
 
-La telemetría y los eventos se envían cada `SYNC_INTERVAL_SECONDS` (60 s). Entre esos envíos,
+La telemetría y los eventos se envían cada `SYNC_INTERVAL_SECONDS` (10 s). Entre esos envíos,
 la configuración (umbral, política, calibración y grants) se consulta sola cada
-`CONFIG_POLL_INTERVAL_SECONDS` (opcional, 15 s por defecto, nunca más que
+`CONFIG_POLL_INTERVAL_SECONDS` (opcional, 5 s por defecto, nunca más que
 `SYNC_INTERVAL_SECONDS`). La consulta envía `If-None-Match` con la versión en caché, así que
 mientras no cambie nada la nube responde `304` sin cuerpo. Un umbral cambiado en la web llega
-al Edge en unos 15 s más la duración de la consulta.
+al Edge en unos 5 s más la duración de la consulta.
+
+En cada consulta el Edge además:
+
+- Recoge las órdenes que las apps dieron por la nube (`GET /api/v1/devices/me/commands`):
+  mantenimiento, silenciar el zumbador y prueba de señal. Las aplica una sola vez por
+  `command_uid` y responde con el estado resultante; el ESP32 las recibe con su siguiente lectura.
+  El técnico y el dueño ya no necesitan estar en la red del local.
+- Avisa `DEVICE_LINK_LOST` cuando el ESP32 no entrega lecturas durante
+  `missed_sync_windows_for_offline` lecturas seguidas (unos 30 s); la nube marca el equipo
+  desconectado al instante. La siguiente lectura lo devuelve a la normalidad.
+
+Si ya tienes un `.env.docker`, actualiza en él `SYNC_INTERVAL_SECONDS=10` y
+`CONFIG_POLL_INTERVAL_SECONDS=5`.
 
 ## Ejecutar con Docker
 
@@ -153,8 +166,8 @@ encolan en la Outbox para la nube:
 
 | Evaluación | Regla | Eventos |
 | --- | --- | --- |
-| Excursión térmica | Temperatura calibrada fuera de rango durante `sustained_excursion_minutes`; cierre dentro del margen de histéresis el mismo tiempo. Si el propietario cambia el rango y la temperatura ya queda dentro del nuevo, la excursión abierta se cierra con la siguiente lectura. Las lecturas con `sensorValid=false` no se evalúan. | `THERMAL_EXCURSION_DETECTED`, `THERMAL_EXCURSION_NORMALIZED` |
-| Mantenimiento | Ventana única por equipo (BUTTON 30 min, APP 2 h, máximo 3 del botón en 24 h). Una ventana del botón se cancela si la temperatura se aleja 5 °C o más del rango. Las lecturas recibidas durante la ventana quedan marcadas. | `MAINTENANCE_WINDOW_STARTED`, `MAINTENANCE_WINDOW_ENDED`, `MAINTENANCE_BUTTON_LIMIT_REACHED` |
+| Excursión térmica | Temperatura calibrada fuera de rango durante `sustained_excursion_minutes`; cierre dentro del margen de histéresis el mismo tiempo. Si el propietario cambia el rango y la temperatura ya queda dentro del nuevo, la excursión abierta se cierra con la siguiente lectura; si la deja fuera, la excursión se abre con la siguiente lectura, sin esperar el tiempo sostenido. Las lecturas con `sensorValid=false` no se evalúan. | `THERMAL_EXCURSION_DETECTED`, `THERMAL_EXCURSION_NORMALIZED` |
+| Mantenimiento | Ventana única por equipo (BUTTON 30 min, APP 2 h, máximo 3 del botón en 24 h). Una ventana del botón se cancela si la temperatura se aleja 5 °C más de lo que estaba al pulsar, de modo que una ventana abierta en plena excursión no se cancela sola. Las lecturas recibidas durante la ventana quedan marcadas. | `MAINTENANCE_WINDOW_STARTED`, `MAINTENANCE_WINDOW_ENDED`, `MAINTENANCE_BUTTON_LIMIT_REACHED` |
 | Falla del sensor | 3 lecturas inválidas seguidas (`INVALID_READINGS`) o el mismo valor durante 180 lecturas mientras cambian la luz o la presencia (`FROZEN_VALUE`); se resuelve con 3 lecturas válidas. | `SENSOR_FAULT_DETECTED`, `SENSOR_FAULT_CLEARED` |
 | Puerta | Luz sobre el umbral durante el debounce: apertura. Se informa si hubo presencia (`null` si el PIR no estuvo disponible) y si ocurrió durante mantenimiento. | `DOOR_OPENED`, `DOOR_OPEN_LIMIT_EXCEEDED`, `DOOR_CLOSED` |
 
